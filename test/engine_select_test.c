@@ -212,7 +212,7 @@ int main(void) {
     ofdm_settings_read("there/is/no/such.conf", &s); CHECK(s.lo_offset == OFDM_LO_OFFSET_4ANT && s.lo_offset == -92);
     CHECK(s.side_ant == 0 && dev("side_ant=Headband\n").side_ant == 3 && dev("side_ant=As before\n").side_ant == 4);
     CHECK(dev("side_ant=Left headband\n").side_ant == 1 && dev("side_ant=Right headband\n").side_ant == 2);
-    CHECK(dev("side_ant=?\n").side_ant == 0 && with("side_ant=Headband\n").side_ant == 0);     /* only dev.conf */
+    CHECK(dev("side_ant=?\n").side_ant == 0 && with("side_ant=Headband\n").side_ant == 3 && both("side_ant=Headband\n", "side_ant=As before\n").side_ant == 4);     /* the menu; dev.conf over it */
     s = both("", "lo_offset=-105\n");         CHECK(s.lo_offset == -105);
     s = both("", "lo_offset=-210\n");         CHECK(s.lo_offset == -210);
     s = both("", "lo_offset=-600\n");         CHECK(s.lo_offset == -92);  /* beyond what the L1C takes: the default */

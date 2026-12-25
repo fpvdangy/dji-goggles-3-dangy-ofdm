@@ -88,7 +88,7 @@
       "label": "DC per radio frame",
       "default": true,
       "live": true,
-      "help": "v3/v4: removes the DC offset every radio frame, for weak signals. Retunes.",
+      "help": "Removes the DC offset every radio frame. Retunes.",
       "when": { "ui_mode": "Advanced", "engine": "E3T", "rx": ["v3", "v4"] }
     },
     "diversity": {
@@ -99,6 +99,22 @@
       "live": true,
       "help": "Quad: the strongest of 4 antennas. Single: the strongest at tune time.",
       "when": { "ui_mode": "Advanced", "engine": "E3T" }
+    },
+    "side_ant": {
+      "type": "enum",
+      "label": "Side antennas",
+      "default": "Fold-out",
+      "options": [
+        "Fold-out",
+        "Headband",
+        "Left headband",
+        "Right headband"
+      ],
+      "live": true,
+      "help": "For the left and right receiver. DSP on G3. Next channel open.",
+      "when": {
+        "ui_mode": "Advanced"
+      }
     },
     "broken": {
       "type": "enum",
@@ -153,7 +169,7 @@
       "default": "Last picture 8 s",
       "options": ["Search page at once", "Last picture 5 s", "Last picture 8 s", "Last picture 15 s", "Last picture 30 s", "Last picture always"],
       "live": true,
-      "help": "Keeps the last picture with SIGNAL LOST while it searches; then the search page."
+      "help": "How long the last picture stays while it searches."
     },
     "band": {
       "type": "enum",
@@ -161,7 +177,7 @@
       "default": "Auto",
       "options": ["Auto", "Wide (27 MS/s / 720p60)", "Narrow (20.48 MS/s / 540p60)"],
       "live": true,
-      "help": "Auto detects Wide (720p60, 540p90, 1080p30) or Narrow (540p60).",
+      "help": "Auto detects it. 540p90 and 1080p30 are Wide.",
       "when": { "ui_mode": "Advanced" }
     },
     "video_mode": {
@@ -178,7 +194,7 @@
       "default": "16:9 Fullscreen",
       "options": ["16:9 Fullscreen", "Native (1:1)", "Camera aspect ratio"],
       "live": true,
-      "help": "Native centres the 1:1 image, adding 1.5 to 3 ms. Camera aspect ratio adds side bars for 4:3 cameras and 540 modes."
+      "help": "Native: 1:1, centred, 1.5 to 3 ms more. Camera aspect ratio: side bars for 4:3 and 540 modes."
     },
     "look": {
       "type": "enum",
@@ -193,7 +209,7 @@
       "label": "Early display",
       "default": true,
       "live": true,
-      "help": "Shows each picture before its last rows are written: up to 10 ms less. Off if the bottom tears.",
+      "help": "Up to 10 ms less latency. Off if the bottom tears.",
       "when": { "ui_mode": "Advanced" }
     },
     "match": {
@@ -201,7 +217,7 @@
       "label": "Panel at camera rate",
       "default": true,
       "live": true,
-      "help": "Panel at the camera's 60 Hz: about 6 ms less latency. Black for a moment when set.",
+      "help": "About 6 ms less latency. Black for a moment when set.",
       "when": { "ui_mode": "Advanced" }
     },
     "panel_follow": {
@@ -241,7 +257,7 @@
       "label": "Record all 60 pictures",
       "default": false,
       "live": true,
-      "help": "With Panel at camera rate, recordings get all 60 pictures/s. Not tested.",
+      "help": "Recordings get all 60 pictures/s. Not tested.",
       "when": { "ui_mode": "Advanced", "match": true }
     },
     "rec_times": {
@@ -249,7 +265,7 @@
       "label": "Recordings at true speed",
       "default": false,
       "live": true,
-      "help": "Rewrites finished files' frame times so they play at true speed. Hardly tested.",
+      "help": "Corrects finished files' frame times. Hardly tested.",
       "when": { "ui_mode": "Advanced" }
     },
     "osd_font": {
@@ -267,7 +283,7 @@
       "default": "Signal and battery",
       "options": ["Off", "Signal and battery", "Recording too"],
       "live": true,
-      "help": "WEAK SIGNAL, SIGNAL LOST, goggles battery; Recording too: NO REC, SD card missing or full.",
+      "help": "Recording too: also NO REC, SD card missing or full.",
       "when": { "ui_mode": "Advanced" }
     },
     "iq_live": {
@@ -283,7 +299,7 @@
       "label": "Open what the scan finds",
       "default": false,
       "live": true,
-      "help": "Opens the channel when Scan Now finds a single transmitter.",
+      "help": "When Scan Now finds a single transmitter.",
       "when": { "ui_mode": "Advanced" }
     },
     "hud_vpos": {

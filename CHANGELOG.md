@@ -5,6 +5,11 @@ Versions marked `-experimental` are test builds: fly them only where losing the 
 
 ## [Unreleased]
 
+### Side antennas
+
+- **New setting *Side antennas*** (Advanced, Goggles 3, DSP): the left and the right receiver use the fold-out or the headband
+  antennas. All four choices switch on real goggles; what they do for range is not measured yet.
+
 ### Panel follows the camera (koorya)
 
 - **The panel's clock can follow the camera**: new setting *Panel follows the camera* (Advanced, off by default, Goggles 3).
