@@ -10,6 +10,10 @@
 #define S2_AMT_LITE_VERSION 1u
 #define S2_AMT_LITE_MAILBOX_GLOBAL S2_L1C_DTCM_GLOBAL
 
+/* Optional flag in S2_AMT_LITE_CONFIGURE arg1 (bit 8): opt out of Door 2 (0x52110000) planar 16-bit
+ * DMA in 4-ant mode (fallback to 4x8-bit DUMP_DMA with d[34] s=2 +12 dB shift). */
+#define S2_AMT_LITE_CFG_NO_DOOR2 (1u << 8)
+
 enum s2_amt_lite_command {
     S2_AMT_LITE_QUERY = 1,
     S2_AMT_LITE_SET_CALIBRATION = 2, /* args: signed reference trim, RC result, 0 */
@@ -79,12 +83,21 @@ struct s2_amt_lite_mailbox {
     uint32_t rxdfe_done_ant3;
     uint32_t dma_cursor;
     uint32_t rf_reg_check;
+    /* Reserve +0xa0..+0xcb (matching upstream Phase E3 cal layout in ant4u/) so Door 2 metadata starts at +0xcc. */
+    uint32_t _pad_ext[11];
+    /* Door 2 (0x52110000) 4-antenna planar 16-bit Raw Time-Domain DMA metadata (append-only) */
+    uint32_t door2_en;           /* +0xcc: 1 when Door 2 planar 16-bit DMA is active (default for 4-ant) */
+    uint32_t door2_ring_base;    /* +0xd0: SHARERAM base (0x73200000, 4 x 256 KiB = 1 MiB) */
+    uint32_t door2_lane_stride;  /* +0xd4: byte stride between adjacent antenna rings (0x40000 = 256 KiB) */
+    uint32_t door2_ring_words;   /* +0xd8: 32-bit complex samples per antenna ring (0x10000 = 65,536) */
+    uint32_t door2_wr0;          /* +0xdc: initial 0x521100e4 counter latched at Door 2 arm */
 };
 
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, req_seq) == 0x10u, "AMT Lite request layout");
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, rsp_seq) == 0x24u, "AMT Lite response layout");
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, tune) == 0x38u, "AMT Lite tune layout");
-_Static_assert(sizeof(struct s2_amt_lite_mailbox) == 0xa0u, "AMT Lite mailbox size");
+_Static_assert(offsetof(struct s2_amt_lite_mailbox, door2_en) == 0xccu, "AMT Lite Door 2 layout");
+_Static_assert(sizeof(struct s2_amt_lite_mailbox) == 0xe0u, "AMT Lite mailbox size");
 
 /* CONFIGURE's second argument: the Band 4 RX mask in bits 0..15, the LO's offset from the channel in signed kHz in bits
  * 16..31 (ours; earlynerd's L1C of 67d9f44 in ant4u/ takes 0..500 in bits 16..30 only) */

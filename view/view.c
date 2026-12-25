@@ -5281,6 +5281,7 @@ int main(int argc, char **argv) {
             if (rpc_path == rpc_std) files.rpc = fol && ofdm_dsp4_doubts(&set) ? ASSET("dsp_rpc4d.bin") : ASSET("dsp_rpc4.bin");
             if (fol && ofdm_dsp4_doubts(&set)) fprintf(stderr, "open_ofdm (s2): with the slicer's doubts (%s)\n", files.rpc);
             files.ants = 4;
+            s2_radio_set_no_door2(fol && set.steady == 1); /* S2_DEM_DELAY=3 held banks fill upper DMEM */
             if (!g_lo_given && radio_set_s2_lo_khz(set.lo_offset) == 0 && set.lo_offset != 0)
                 fprintf(stderr, "open_ofdm (s2): LO %+d kHz from the channel, the receiver's DC at carrier %+.1f\n",
                         set.lo_offset, -1.0 + set.lo_offset / 26.3671875);

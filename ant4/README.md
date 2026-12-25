@@ -5,8 +5,9 @@
 [earlynerd/tinkerglass-mod-open-ofdm](https://github.com/earlynerd/tinkerglass-mod-open-ofdm), branch
 `phase-d/4ant-mrc-preflight` (AGPL-3.0-or-later; files marked so are MIT). That branch is not finished.
 Only the files that the 4-antenna firmware is built from are here. `hook/` was taken at `8d7c166` and is now based on
-upstream `71618ce`, with `7d250a6` in `hook/l1c/rfic.c` (full hashes in `COMMIT`): his `1d34efe`, `67d9f44`, `e607670` and
-`7d250a6` are ported into it. To see what was changed here, compare `hook/` with `71618ce`.
+upstream `ce7eab0`, with `7d250a6` in `hook/l1c/rfic.c` (full hashes in `COMMIT`): his `1d34efe`, `67d9f44`, `e607670`,
+`7d250a6`, `ab09849`, `e4f47d2`, `71618ce`, `240c444`, and `ce7eab0` are ported into it. To see what was changed here,
+compare `hook/` with `ce7eab0`.
 `assets/` are upstream's images of `8d7c166`, byte for byte, kept for comparison; no setting loads them any more.
 
 On top of that, from the same branch: `bd6bf91` (no stall while the CP is polled, a faster 8-tap Wiener build) and
@@ -181,6 +182,33 @@ Not taken from these commits: the overrun guard's own restore of the refresh bit
 them back, with a signal), the L1C's narrow band, and his view changes except the datalink's tolerant sync, the build
 stamps in the log and DEMOD_BATCH's baseband offset (`../view/`). Tests: `../test/lo_offset_test.c`,
 `../test/test_ofdm_e2e.cpp`. Not flown yet.
+
+**RXDFE +12 dB 8-bit shift, full RF IOMUX, G3 FEM bypass, and Door 2 4-antenna planar 16-bit DMA** (upstream `240c444` and
+`ce7eab0`, ported into `dsp/`, `hook/`, and `../view/`).
+
+- `hook/l1c/rxdfe.c`, `../docs/SPARROW2_RXDFE.md`: replaced the opaque 40-word `k_desc_template` with clean-room symbolic
+  bitfields (removing unused external parallel-dump pinmux), enabled `d[34][19:16] = 2` (+12 dB saturating shift) in 4-ant
+  8-bit `DUMP_DMA` fallback mode, and added Door 2 (`0x52110000`) 4-antenna planar 16-bit Raw Time-Domain DMA (4 × 256 KiB
+  at `0x73200000..0x732fffff`, 65,536 samples/lane, `d[34] s=0` full 12-bit dynamic range, `d[5] = 0x4000`, `d[28] |= 1<<29`
+  NCO continuity). Door 2 is ON by default in 4-antenna mode on Goggles 3 (`S2_AMT_LITE_CFG_NO_DOOR2`, `OFDM_NO_DOOR2=1`
+  opts back out to 8-bit `DUMP_DMA`). `s2_amt_lite_rxdfe_stop()` halts and resets all 4 RXDFE lanes before `door2_stop()`
+  and W1C `+0x18 = 0x0f`, preventing `+0x1c = 0x08` latchup across repeated stop/start cycles.
+- `hook/l1c/rfic.c`: initialized all 68 RF IOMUX registers (`0x400050d0..0x400051dc`), aligned G3 Band 4 FEM Bank 1
+  (`0x4b` all 4 LNAs ON / `0xd8` bypassed) and fold-out antenna Bank 2 (`0x02`, sequencer `0x21000001` / `0x21030001`),
+  and enabled live per-antenna external FEM LNA bypass (`<= -1 dB` bypass, `>= +9 dB` ON, +18 dB RFIC base shift,
+  `-33..+45 dB` AGC range matched in `hook/s2/s2_auto_fe.h`).
+- `dsp/dsp_ofdm_kernels.py`, `dsp/build_dsp.py`, `hook/s2/s2_dsp_rpc.h`: added `OP_OFDM_ZIP_4ANT` (OP 28) to zip the 4
+  planar 16-bit lanes into `{ANT0,ANT2}` and `{ANT1,ANT3}` for the existing `NCO_MIX_2ANT`/`FFT1024_2ANT`/`MRC4_COMBINE`
+  pipeline; moved this repo's `OP_OFDM_ROT_SLICE_DOUBT` (`dsp_rpc4d.bin` only) from OP 28 to OP 29.
+- `hook/ap_ofdm.c`, `hook/s2/s2_l1c_amt_lite.h`, `hook/s2/s2_rxdfe.h`, `hook/s2/s2_auto_fe.h`, `hook/s2/s2_ofdm_demod.h`,
+  `../view/s2_radio.c`, `../view/ofdm_rx_dsp.c`: padded `s2_amt_lite_mailbox` to keep Door 2 fields at `+0xcc..+0xdf`
+  (matching upstream ABI; `s2_door2_active()` checks all four geometry words so `ant4u/` N3 diagnostics at `+0xcc` never
+  false-match), expanded `DEM_DMEM_BATCH` (`0x900` / `0xa00` B, moving `S2_AP_REFINE`'s `DEM_DMEM_FIX_IDX` to `0x3b000` in
+  the unused top of `DEM_DMEM_RAW`), placed `DEM_DMEM_P16_RAW` at `0x5c000` (`S2_DEM_DELAY=0`) and `0x6c000`
+  (`S2_DEM_DELAY=2`), and opted `S2_DEM_DELAY=3` out via `S2_AMT_LITE_CFG_NO_DOOR2` (its 3 held spectrum banks fill
+  `0x3c000..0x7bfff`). Also ported 4-ant 8-bit `dc2` RMS subtraction (`mi_q4/mq_q4`), `fe.state == 2` closed-loop DSP NCO
+  gate, `was_good` guard on `timing_jump_req`, `uint64` EVM/timing accumulators, `evm_q15 = 65535` on weightless recovery,
+  `agc.stop_req` in `IQ_STREAM`, and `noinline` `s2_udiv64`.
 
 ## Keeping it apart
 

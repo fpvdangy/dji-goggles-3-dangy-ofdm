@@ -52,14 +52,12 @@ static inline void s2_relock_stop(struct s2_relock *r)
 static void s2_relock_pairs(const struct s2_auto_fe *fe, uint32_t ring_base, uint32_t mask, uint32_t from,
                             uint32_t step, uint32_t n, float *re, float *im, float leak, float *pw)
 {
-    const volatile uint64_t *ring = (const volatile uint64_t *)(uintptr_t)ring_base;
     uint32_t na, rms;
     const uint32_t cp_mask = s2_auto_fe_cp_ant_mask(fe, &na, &rms);
     for (uint32_t c = 0u; c < n; c++) {
         int32_t a, b, e;
         const uint32_t i0 = from + c * step;
-        s2_auto_cp_sample_pair(ring, mask, fe->fmt_4x8b, cp_mask, fe->dc_i, fe->dc_q,
-                               i0 & mask, (i0 + S2_OFDM_NFFT) & mask, &a, &b, &e);
+        s2_auto_cp_sample_pair(ring_base, mask, fe, cp_mask, i0 & mask, (i0 + S2_OFDM_NFFT) & mask, &a, &b, &e);
         const float x = (float)a, y = (float)b;
         re[c] += x - re[c] * leak;
         im[c] += y - im[c] * leak;

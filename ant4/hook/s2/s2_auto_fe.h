@@ -4,9 +4,9 @@
  *
  * Runs directly on Sparrow2 AP (Cortex-M7 @ 416 MHz) with zero host (E3T) control loop
  * and zero libm / floating-point dependencies:
- *   1. Independent per-antenna (ANT2 & ANT3) two-regime hysteresis AGC targeting
- *      the measured 280 LSB linear RFIC P1dB sweet spot (panic_peak = 1350, LNA
- *      +8<->+9 dB hysteresis [<=+4 / >=+13 dB], 30 ms LNA cooldown, one-shot 0x000100ac).
+ *   1. Independent per-antenna (ANT0..ANT3) two-regime hysteresis AGC targeting
+ *      the measured 280 LSB linear RFIC P1dB sweet spot (panic_peak = 1350, external
+ *      FEM LNA bypass <=-1 dB / ON >=+9 dB hysteresis, 30 ms LNA cooldown).
  *   2. Local SHARERAM Gram-Schmidt per-antenna IQMC calibration -> 0x731948f0.
  *   3. Fast (<0.4 ms) 8-symbol sliding-window CP-boundary acquire -> even-aligned rd_samp
  *      (128-bit DDMA_IN safe) + initial live RXDFE NCO frequency snap.
@@ -37,29 +37,29 @@
 #define S2_AGC_DEAD_LO      160u  /* -4.9 dB below 280 */
 #define S2_AGC_DEAD_HI      450u  /* +4.1 dB above 280 */
 #define S2_AGC_PANIC_PEAK   1450u
-#define S2_AGC_MIN_DB       (-15) /* RF-cal verified monotonic across -15..+45 dB on Goggles 3 */
+#define S2_AGC_MIN_DB       (-33) /* External FEM bypass (+18 dB RFIC comp) extends monotonic gain to -33 dB */
 #define S2_AGC_MAX_DB       45
 /* The AGC's top, S2_AGC_MAX_DB unless DEMOD_STREAM asks for less (a3 bits 24..31 without S2_DEMOD_GAIN_HOLD, view's
  * agc_max): at +45 dB the carriers around the DC hole come wrong in every symbol (the stripes of 2026-12-22) */
 static int32_t g_s2_agc_cut_db;                 /* how far below S2_AGC_MAX_DB the top is (zero: no .data in the image) */
 #define g_s2_agc_top_db (S2_AGC_MAX_DB - g_s2_agc_cut_db)
-#define S2_AGC_LNA_LOW_MAX  8     /* LOW-LNA regime: -15..+8 dB */
-#define S2_AGC_LNA_HI_MIN   9     /* HIGH-LNA regime: +9..+45 dB */
-#define S2_AGC_LNA_UP_THR   13    /* LOW -> HIGH threshold (+13 dB) */
-#define S2_AGC_LNA_DN_THR   4     /* HIGH -> LOW threshold (+4 dB) */
+#define S2_AGC_LNA_LOW_MAX  8     /* External FEM LNA bypassed regime: -33..+8 dB (matches rfic.c) */
+#define S2_AGC_LNA_HI_MIN   0     /* External FEM LNA high-gain regime: 0..+45 dB (matches rfic.c) */
+#define S2_AGC_LNA_UP_THR   9     /* Bypass -> FEM ON threshold (+9 dB, 10 dB hysteresis) */
+#define S2_AGC_LNA_DN_THR   (-1)  /* FEM ON -> Bypass threshold (-1 dB, 10 dB hysteresis) */
 #define S2_AGC_LNA_CD_TICKS    48u /* 48 * 1.25 ms = 60 ms LNA cooldown */
 #define S2_AGC_SETTLE_TICKS    32u /* 32 * 1.25 ms = 40 ms SPI settle hold on gain-up (zero ping-pong!) */
 #define S2_AGC_SETTLE_DN_TICKS 16u /* 16 * 1.25 ms = 20 ms faster step-down on fade re-entry */
 
-/* 4x8-bit RXDFE AGC scaling: maps int8 [10..28] LSB linear RFIC sweet spot (target ~17.5,
- * panic >= 90 LSB, hard >= 108 LSB, rail +-127) onto the 280 / 1450 16-bit AGC curve so
- * 11-12 dB PAPR OFDM signals never soft-clip in the 8-bit ADC. */
+/* 4x8-bit RXDFE AGC scaling: with RXDFE d[34][19:16]=2 (+12 dB saturating left-shift before
+ * the 0x30 >>6 packer -> net x_14>>4), S2_AGC_8B_RMS_MUL=16 aligns int8 [10..28] LSB (target
+ * ~17.5, panic >= 90, hard >= 108, rail +-127) 1:1 onto 2-ant's 280 / 1450 RFIC operating point. */
 #define S2_AGC_8B_RMS_MUL   16u
 #define S2_AGC_8B_PK_MUL    16u
 #define S2_AGC_8B_OVER_LO   90u
 #define S2_AGC_8B_OVER_HI   108u
 
-/* Minimum active RMS gate for CP acquire/track (8-bit +45 dB room noise floor is ~2.5-4.0 LSB!) */
+/* Minimum active RMS gate for CP acquire/track (8-bit +45 dB room noise floor is ~7-10 LSB with d[34] sh=2) */
 #define S2_FE_MIN_RMS_8B    2u
 #define S2_FE_MIN_RMS_16B   15u
 
@@ -91,8 +91,10 @@ struct s2_agc_ch {
 };
 
 struct s2_auto_fe {
-    uint32_t ant_mask;       /* 0x04=ANT2, 0x08=ANT3, 0x0c=2-ant, 0x0f=4-ant 4x8-bit */
-    uint32_t fmt_4x8b;       /* 1 when ant_mask == 0x0f (4x8-bit packed IQ), 0 for 2x16-bit */
+    uint32_t ant_mask;       /* 0x04=ANT2, 0x08=ANT3, 0x0c=2-ant, 0x0f=4-ant (Door 2 4x16p or DUMP_DMA 4x8b) */
+    uint32_t fmt_4x8b;       /* 1 when ant_mask == 0x0f in 4x8-bit packed DUMP_DMA mode */
+    uint32_t fmt_4x16p;      /* 1 when ant_mask == 0x0f in Door 2 planar 16-bit DMA mode */
+    uint32_t lane_stride;    /* Door 2 byte stride between planar antenna rings (0x40000 = 256 KiB) */
     uint32_t f_adc_hz;       /* 221000000 (AFE 0x21) or 247000000 (AFE 0x25) */
     uint32_t use_dsp_nco;    /* 1: keep HW RXDFE NCO frozen; CEVA-XC DSP NCO tracks CFO phase-continuously */
     uint32_t allow_acq;      /* 1: allow s2_auto_cp_acquire inside tick (0 while demod locked to avoid 180 us spike) */
@@ -168,8 +170,13 @@ static int32_t g_s2_fe_fold_re[S2_OFDM_HALF_TSYM];
 static int32_t g_s2_fe_fold_im[S2_OFDM_HALF_TSYM];
 static int32_t g_s2_fe_fold_en[S2_OFDM_HALF_TSYM];
 
-/* Freestanding 64-bit unsigned/signed division (zero libgcc/__aeabi_* runtime deps) */
+/* Freestanding 64-bit unsigned/signed division (zero libgcc/__aeabi_* runtime deps).
+ * Kept out-of-line so 20+ non-hot call sites in AP don't duplicate the 64-step loop. */
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline, unused)) uint64_t s2_udiv64(uint64_t n, uint64_t d)
+#else
 static inline uint64_t s2_udiv64(uint64_t n, uint64_t d)
+#endif
 {
     if (d == 0ULL) return 0ULL;
     if (n <= 0xffffffffULL && d <= 0xffffffffULL) {
@@ -459,22 +466,22 @@ static inline int s2_agc_ch_apply(struct s2_agc_ch *ch, int32_t step)
 
     int32_t next_g = desired;
     if (!ch->lna_high) {
-        /* Currently in LOW-LNA [-15..+8 dB] */
+        /* Currently in external FEM bypassed regime [-33..+8 dB] */
         if (desired >= S2_AGC_LNA_UP_THR && ch->lna_cd == 0u) {
             ch->lna_high = 1u;
             ch->lna_cd   = S2_AGC_LNA_CD_TICKS;
             ch->lna_switches++;
-            next_g = (desired > S2_AGC_LNA_HI_MIN + 2) ? desired : (S2_AGC_LNA_HI_MIN + 2);
+            next_g = (desired > S2_AGC_LNA_UP_THR) ? desired : S2_AGC_LNA_UP_THR;
         } else if (next_g > S2_AGC_LNA_LOW_MAX) {
             next_g = S2_AGC_LNA_LOW_MAX;
         }
     } else {
-        /* Currently in HIGH-LNA [+9..+45 dB] */
+        /* Currently in external FEM LNA ON regime [0..+45 dB] */
         if (desired <= S2_AGC_LNA_DN_THR && ch->lna_cd == 0u) {
             ch->lna_high = 0u;
             ch->lna_cd   = S2_AGC_LNA_CD_TICKS;
             ch->lna_switches++;
-            next_g = (desired < S2_AGC_LNA_LOW_MAX - 2) ? desired : (S2_AGC_LNA_LOW_MAX - 2);
+            next_g = (desired < S2_AGC_LNA_DN_THR) ? desired : S2_AGC_LNA_DN_THR;
         } else if (next_g < S2_AGC_LNA_HI_MIN) {
             next_g = S2_AGC_LNA_HI_MIN;
         }
@@ -574,11 +581,12 @@ static inline void s2_auto_apply_gain(uint32_t ant_mask, int32_t gain_db);
 static inline uint32_t s2_agc_max_rms(const struct s2_auto_fe *fe)
 {
     uint32_t m = fe->rms_a2 > fe->rms_a3 ? fe->rms_a2 : fe->rms_a3;
-    if (fe->fmt_4x8b) {
+    if (fe->fmt_4x8b || fe->fmt_4x16p) {
         if (fe->rms_a0 > m) m = fe->rms_a0;
         if (fe->rms_a1 > m) m = fe->rms_a1;
-    } else {
-        m /= 20u;   /* 2x16-bit: the 280 target stands for int8 14 */
+    }
+    if (!fe->fmt_4x8b) {
+        m /= 20u;   /* 16-bit (2-ant or Door 2 4-ant): the 280 target stands for int8 14 */
     }
     return m;
 }
@@ -733,7 +741,9 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     for (uint32_t i = 0u; i < sizeof(*fe); i++) p[i] = 0u;
 
     fe->ant_mask    = ant_mask ? ant_mask : 0x0cu;
-    fe->fmt_4x8b    = ((fe->ant_mask & 0x0fu) == 0x0fu) ? 1u : 0u;
+    fe->fmt_4x16p   = ((fe->ant_mask & 0x0fu) == 0x0fu && s2_door2_active()) ? 1u : 0u;
+    fe->fmt_4x8b    = ((fe->ant_mask & 0x0fu) == 0x0fu && !fe->fmt_4x16p) ? 1u : 0u;
+    fe->lane_stride = fe->fmt_4x16p ? S2_DOOR2_LANE_STRIDE : 0u;
     fe->f_adc_hz    = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
     fe->use_dsp_nco = s2_amt_lite_active() ? 1u : 0u;
     fe->allow_acq   = 1u;
@@ -856,12 +866,12 @@ static inline uint32_t s2_auto_fe_best_ant(const struct s2_auto_fe *fe, uint32_t
     return aw;
 }
 
-/* Return bitmask of active non-clipped antennas for multi-antenna CP correlation (bits 0..3 in 4x8b, 0..1 in 2x16b) */
+/* Return bitmask of active non-clipped antennas for multi-antenna CP correlation (bits 0..3 in 4-ant, 0..1 in 2x16b) */
 static inline uint32_t s2_auto_fe_cp_ant_mask(const struct s2_auto_fe *fe, uint32_t *out_n_ants,
                                               uint32_t *out_max_rms)
 {
     uint32_t mask = 0u, n = 0u, max_r = 0u;
-    if (fe->fmt_4x8b) {
+    if (fe->fmt_4x8b || fe->fmt_4x16p) {
         const uint32_t rms[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
         mask = 0x0fu & ~fe->clip_mask;
         if (mask == 0u) mask = 0x0fu;
@@ -890,10 +900,11 @@ static inline uint32_t s2_auto_fe_cp_ant_mask(const struct s2_auto_fe *fe, uint3
  * re-admit once clip_pct < 25%. Never excludes all active chains. */
 static inline void s2_auto_fe_update_clip_mask(struct s2_auto_fe *fe)
 {
-    const uint32_t na = fe->fmt_4x8b ? 4u : (((fe->ant_mask & 0x0cu) == 0x0cu) ? 2u : 1u);
+    const uint32_t is_4ant = (fe->fmt_4x8b || fe->fmt_4x16p) ? 1u : 0u;
+    const uint32_t na = is_4ant ? 4u : (((fe->ant_mask & 0x0cu) == 0x0cu) ? 2u : 1u);
     if (na < 2u) { fe->clip_mask = 0u; return; }
     uint32_t rms[4];
-    if (fe->fmt_4x8b) {
+    if (is_4ant) {
         rms[0] = fe->rms_a0; rms[1] = fe->rms_a1; rms[2] = fe->rms_a2; rms[3] = fe->rms_a3;
     } else {
         rms[0] = fe->rms_a2; rms[1] = fe->rms_a3; rms[2] = 0u; rms[3] = 0u;
@@ -936,6 +947,63 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
     uint32_t step = (n_samps >= 128u) ? (n_samps >> 7) : 1u;
     if (step == 33u) step = 31u; /* avoid exact divisor of T_SYM=1056 (32*33) */
     uint32_t cnt = 0u;
+
+    if (fe->fmt_4x16p) {
+        /* Door 2 4-antenna planar 16-bit IQ (exact 12-bit [-2048..+2047] scale, matching 2-ant 16-bit!) */
+        uint32_t pk[4] = { 0u, 0u, 0u, 0u };
+        uint32_t ov[4] = { 0u, 0u, 0u, 0u };
+        uint32_t rms_out[4] = { 0u, 0u, 0u, 0u };
+        const uint32_t lstr = fe->lane_stride ? fe->lane_stride : S2_DOOR2_LANE_STRIDE;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            const volatile uint32_t *lring = (const volatile uint32_t *)(uintptr_t)(ring_base + a * lstr);
+            uint64_t s2 = 0ULL;
+            int32_t  si = 0, sq = 0;
+            uint32_t cl = 0u;
+            cnt = 0u;
+            for (uint32_t k = 0u; k < n_samps && cnt < 256u; k += step, cnt++) {
+                uint32_t idx = (start_samp + k) & ring_mask;
+                uint32_t w   = lring[idx];
+                int32_t  iv  = (int16_t)(w & 0xffffu);
+                int32_t  qv  = (int16_t)(w >> 16);
+                uint32_t ai  = s2_abs32(iv), aq = s2_abs32(qv);
+                uint32_t m   = (ai > aq) ? ai : aq;
+                if (m > pk[a]) pk[a] = m;
+                if (m >= S2_AGC_PANIC_PEAK) ov[a] += 1u + ((m >= S2_AGC_PANIC_HARD) ? 0x10000u : 0u);
+                if (m >= 1800u) cl++;
+                si += iv;
+                sq += qv;
+                s2 += (uint64_t)(int64_t)(iv * iv + qv * qv);
+            }
+            if (cnt > 0u) {
+                int32_t icnt = (int32_t)cnt;
+                int32_t mi = si / icnt;
+                int32_t mq = sq / icnt;
+                fe->dc_i[a] = mi;
+                fe->dc_q[a] = mq;
+                int32_t mi_q4 = (si * 16) / icnt;
+                int32_t mq_q4 = (sq * 16) / icnt;
+                if (mi_q4 >  32767) mi_q4 =  32767; else if (mi_q4 < -32767) mi_q4 = -32767;
+                if (mq_q4 >  32767) mq_q4 =  32767; else if (mq_q4 < -32767) mq_q4 = -32767;
+                if (!fe->dc_q4_valid) {
+                    fe->dc_q4[a][0] = (int16_t)mi_q4;
+                    fe->dc_q4[a][1] = (int16_t)mq_q4;
+                } else {
+                    fe->dc_q4[a][0] = (int16_t)(fe->dc_q4[a][0] + ((mi_q4 - (int32_t)fe->dc_q4[a][0]) >> 2));
+                    fe->dc_q4[a][1] = (int16_t)(fe->dc_q4[a][1] + ((mq_q4 - (int32_t)fe->dc_q4[a][1]) >> 2));
+                }
+                fe->clip_pct[a] = (cl * 100u) / cnt;
+                int64_t mean_p = (int64_t)s2_udiv64(s2, (uint64_t)cnt) -
+                                 ((int64_t)mi * mi + (int64_t)mq * mq);
+                rms_out[a] = (mean_p > 0LL) ? s2_isqrt64((uint64_t)mean_p) : 0u;
+            }
+        }
+        fe->dc_q4_valid = 1u;
+        fe->rms_a0  = rms_out[0]; fe->rms_a1  = rms_out[1]; fe->rms_a2  = rms_out[2]; fe->rms_a3  = rms_out[3];
+        fe->peak_a0 = pk[0];      fe->peak_a1 = pk[1];      fe->peak_a2 = pk[2];      fe->peak_a3 = pk[3];
+        fe->over_a0 = ov[0];      fe->over_a1 = ov[1];      fe->over_a2 = ov[2];      fe->over_a3 = ov[3];
+        s2_auto_fe_update_clip_mask(fe);
+        return;
+    }
 
     if (fe->fmt_4x8b) {
         uint64_t s2[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
@@ -992,8 +1060,9 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
                     g_s2_level_rms16[a] = (pw > 0LL) ? s2_isqrt64((uint64_t)pw) : 0u;
                 }
 #endif
-                /* Remove 0-Hz DC power from RMS so LO leakage never fools AGC or min_rms */
-                int64_t dc2 = ((int64_t)fe->dc_i[a] * fe->dc_i[a] + (int64_t)fe->dc_q[a] * fe->dc_q[a]) >> 2;
+                /* Remove exact 0-Hz DC power (mean(x)^2, using mi_q4/mq_q4 rather than 2*x+1 dc_i/dc_q
+                 * which biased DC^2 by +0.5 LSB per axis!) so LO leakage never skews AGC or min_rms. */
+                int64_t dc2 = ((int64_t)mi_q4 * mi_q4 + (int64_t)mq_q4 * mq_q4) >> 8;
                 int64_t mean_p = (int64_t)s2_udiv64(s2[a], (uint64_t)cnt) - dc2;
                 uint32_t r = (mean_p > 0LL) ? s2_isqrt64((uint64_t)mean_p) : 0u;
                 if (a == 0u) fe->rms_a0 = r;
@@ -1076,17 +1145,40 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
  *   - Stage 2 (fine): stride 2 samples over +-10 samples around coarse peak (26 taps -> 11 even
  *     offsets, 16-tap exact CP boxcar) for exact 128-bit DDMA-aligned boundary & CFO snap.
  */
-static inline void s2_auto_cp_sample_pair(const volatile uint64_t *ring64, uint32_t ring_mask,
-                                          uint32_t fmt_4x8b, uint32_t cp_mask,
-                                          const int32_t dc_i[4], const int32_t dc_q[4],
+static inline void s2_auto_cp_sample_pair(uint32_t ring_base, uint32_t ring_mask,
+                                          const struct s2_auto_fe *fe, uint32_t cp_mask,
                                           uint32_t idx0, uint32_t idx1,
                                           int32_t *out_re, int32_t *out_im, int32_t *out_en)
 {
     int32_t re = 0, im = 0, en = 0;
+    const int32_t *dc_i = fe->dc_i;
+    const int32_t *dc_q = fe->dc_q;
+    if (fe->fmt_4x16p) {
+        const uint32_t lstr = fe->lane_stride ? fe->lane_stride : S2_DOOR2_LANE_STRIDE;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            if (!(cp_mask & (1u << a))) continue;
+            const volatile uint32_t *lring = (const volatile uint32_t *)(uintptr_t)(ring_base + a * lstr);
+            uint32_t w0 = lring[idx0];
+            uint32_t w1 = lring[idx1];
+            int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - dc_i[a];
+            int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - dc_q[a];
+            int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - dc_i[a];
+            int32_t b1 = (int32_t)(int16_t)(w1 >> 16) - dc_q[a];
+            re += a0 * a1 + b0 * b1;
+            im += a0 * b1 - b0 * a1;
+            en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+        }
+        (void)ring_mask;
+        *out_re = re;
+        *out_im = im;
+        *out_en = en;
+        return;
+    }
     /* Single 64-bit LDRD AXI load per sample (2x fewer uncached SHARERAM transactions vs 2x LDR) */
+    const volatile uint64_t *ring64 = (const volatile uint64_t *)(uintptr_t)ring_base;
     const uint64_t q0 = ring64[idx0];
     const uint64_t q1 = ring64[idx1];
-    if (fmt_4x8b) {
+    if (fe->fmt_4x8b) {
         if (cp_mask & 0x03u) {
             uint32_t w0 = (uint32_t)q0;
             uint32_t w1 = (uint32_t)q1;
@@ -1206,7 +1298,6 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         g_s2_fe_fold_en[c] = 0;
     }
 
-    const volatile uint64_t *ring64 = (const volatile uint64_t *)(uintptr_t)ring_base;
     for (uint32_t sym = 0u; sym < n_coarse_syms; sym++) {
         uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
         for (uint32_t c = 0u; c < COARSE_N; c++) {
@@ -1214,8 +1305,7 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             uint32_t idx0 = (sbase + m) & ring_mask;
             uint32_t idx1 = (sbase + m + S2_OFDM_NFFT) & ring_mask;
             int32_t re, im, en;
-            s2_auto_cp_sample_pair(ring64, ring_mask, fe->fmt_4x8b, cp_mask,
-                                   fe->dc_i, fe->dc_q, idx0, idx1, &re, &im, &en);
+            s2_auto_cp_sample_pair(ring_base, ring_mask, fe, cp_mask, idx0, idx1, &re, &im, &en);
             g_s2_fe_fold_re[c] += re;
             g_s2_fe_fold_im[c] += im;
             g_s2_fe_fold_en[c] += en;
@@ -1284,8 +1374,7 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             uint32_t idx0 = (sbase + (uint32_t)m) & ring_mask;
             uint32_t idx1 = (sbase + (uint32_t)m + S2_OFDM_NFFT) & ring_mask;
             int32_t re, im, en;
-            s2_auto_cp_sample_pair(ring64, ring_mask, fe->fmt_4x8b, cp_mask,
-                                   fe->dc_i, fe->dc_q, idx0, idx1, &re, &im, &en);
+            s2_auto_cp_sample_pair(ring_base, ring_mask, fe, cp_mask, idx0, idx1, &re, &im, &en);
             fre[i] += re;
             fim[i] += im;
             fen[i] += en;
@@ -1376,11 +1465,8 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         uint32_t locked = (base_samp + best_off) & ring_mask;
         /* Sample fresh live RXDFE write pointer right AFTER acquire loop and advance `locked`
          * by exact multiples of T_SYM=1056 so lag stays cleanly <= 4 * T_SYM (zero overrun!). */
-        uint32_t wr_now = s2_rxdfe_write_ptr();
-        uint32_t ring_bytes = (ring_mask + 1u) << 3;
-        if (wr_now >= ring_base && wr_now < ring_base + ring_bytes) {
-            wr_samp = ((wr_now - ring_base) >> 3) & ring_mask;
-        }
+        (void)s2_rxdfe_read_wr_samp(ring_base, (ring_mask + 1u) << 3, ring_mask,
+                                    (int)fe->fmt_4x16p, &wr_samp);
         uint32_t lag = (wr_samp - locked) & ring_mask;
         if (lag > 4u * S2_OFDM_TSYM && lag < (ring_mask + 1u) - 2048u) {
             uint32_t skip_syms = (lag - 2u * S2_OFDM_TSYM) / S2_OFDM_TSYM;
@@ -1418,7 +1504,31 @@ static __attribute__((noinline)) void s2_cp_tap_corr(const volatile uint32_t *ri
     int64_t sr = 0LL, si = 0LL;
     uint64_t se = 0ULL;
     if (sym_step == 0u) sym_step = 8u;
-    if (fe->fmt_4x8b) {
+    if (fe->fmt_4x16p) {
+        const uint32_t rbase = (uint32_t)(uintptr_t)ring;
+        const uint32_t lstr  = fe->lane_stride ? fe->lane_stride : S2_DOOR2_LANE_STRIDE;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            if (!(cp_mask & (1u << a))) continue;
+            const volatile uint32_t *lring = (const volatile uint32_t *)(uintptr_t)(rbase + a * lstr);
+            const int32_t mia = fe->dc_i[a], mqa = fe->dc_q[a];
+            for (uint32_t s = 0u; s < 32u; s += sym_step) {
+                uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
+                for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
+                    uint32_t idx0 = (sbase + k) & ring_mask;
+                    uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
+                    uint32_t w0 = lring[idx0];
+                    uint32_t w1 = lring[idx1];
+                    int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mia;
+                    int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mqa;
+                    int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mia;
+                    int32_t b1 = (int32_t)(int16_t)(w1 >> 16) - mqa;
+                    sr += (int64_t)(a0 * a1 + b0 * b1);
+                    si += (int64_t)(a0 * b1 - b0 * a1);
+                    se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                }
+            }
+        }
+    } else if (fe->fmt_4x8b) {
         const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
         const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
         const int32_t mi2 = fe->dc_i[2], mq2 = fe->dc_q[2];
@@ -1539,7 +1649,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
 
     uint32_t rms_ctl = 0u, pk_ctl = 0u;
     uint32_t ov_lo = 0u, ov_hi = 0u;
-    if (fe->fmt_4x8b) {
+    if (fe->fmt_4x8b || fe->fmt_4x16p) {
         const uint32_t rm[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
         const uint32_t pk[4] = { fe->peak_a0, fe->peak_a1, fe->peak_a2, fe->peak_a3 };
         const uint32_t ov[4] = { fe->over_a0, fe->over_a1, fe->over_a2, fe->over_a3 };
@@ -1549,9 +1659,11 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
             if ((ov[a] & 0xffffu) > ov_lo) ov_lo = ov[a] & 0xffffu;
             if ((ov[a] >> 16) > ov_hi)     ov_hi = ov[a] >> 16;
         }
-        /* Map int8 [13..37] LSB linear RFIC sweet spot (target ~23, panic >= 90) onto 280 / 1450 AGC curve */
-        rms_ctl *= S2_AGC_8B_RMS_MUL;
-        pk_ctl  *= S2_AGC_8B_PK_MUL;
+        if (fe->fmt_4x8b) {
+            /* Map int8 [13..37] LSB linear RFIC sweet spot onto 280 / 1450 AGC curve */
+            rms_ctl *= S2_AGC_8B_RMS_MUL;
+            pk_ctl  *= S2_AGC_8B_PK_MUL;
+        }
     } else {
         if (fe->ant_mask & 0x04u) {
             if (fe->rms_a2 > rms_ctl) rms_ctl = fe->rms_a2;
@@ -1568,17 +1680,19 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
     }
     uint32_t prev_agc_updates = fe->agc_updates;
     if (!fe->gain_hold) {
-        if (fe->fmt_4x8b && s2_amt_lite_active()) {
-            /* Independent per-antenna RFIC gain control on standalone L1C (4x8-bit):
-             * keeps all 4 chains at optimal ~23 LSB int8 sweet spot even with 12+ dB patch/omni mismatch! */
+        if ((fe->fmt_4x8b || fe->fmt_4x16p) && s2_amt_lite_active()) {
+            /* Independent per-antenna RFIC gain control on standalone L1C (Door 2 4x16p or 4x8b):
+             * keeps all 4 chains at optimal 280 LSB linear sweet spot even with 12+ dB patch/omni mismatch! */
             struct s2_agc_ch *chs[4] = { &fe->agc_a0, &fe->agc_a1, &fe->agc_a2, &fe->agc_a3 };
             const uint32_t rm[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
             const uint32_t pk[4] = { fe->peak_a0, fe->peak_a1, fe->peak_a2, fe->peak_a3 };
             const uint32_t ov[4] = { fe->over_a0, fe->over_a1, fe->over_a2, fe->over_a3 };
+            const uint32_t rm_mul = fe->fmt_4x8b ? S2_AGC_8B_RMS_MUL : 1u;
+            const uint32_t pk_mul = fe->fmt_4x8b ? S2_AGC_8B_PK_MUL  : 1u;
             int chg[4] = { 0, 0, 0, 0 };
             for (uint32_t a = 0u; a < 4u; a++) {
-                uint32_t ra = rm[a] * S2_AGC_8B_RMS_MUL;
-                uint32_t pa = pk[a] * S2_AGC_8B_PK_MUL;
+                uint32_t ra = rm[a] * rm_mul;
+                uint32_t pa = pk[a] * pk_mul;
                 chg[a] = fe->agc_peaks
                        ? s2_agc_ch_tick_peaks_dt(chs[a], ra, ov[a], dt)
                        : s2_agc_ch_tick_dt(chs[a], ra, pa, dt);

@@ -50,7 +50,8 @@
 #define S2_DSP_OP_OFDM_NCO_MIX_2ANT 25u /* a0=raw_2ant(8K), a1=vbase(128B), a2=rot0_q15, a3=step16_q15 */
 #define S2_DSP_OP_OFDM_UNPACK_4ANT  26u /* a0=raw_4x8b(8K), a1=pair02(8K), a2=pair13(8K), a3=shift(0..8) */
 #define S2_DSP_OP_OFDM_MRC4_COMBINE 27u /* a0=y_base(4x4K), a1=w_base(4x4K), a2=z_out(4K), a3=n_bins(32x) */
-#define S2_DSP_OP_OFDM_ROT_SLICE_DOUBT 28u /* dsp_rpc4d.bin only: as 22 with thr_i32 >> 16 = D; the 112 B of
+#define S2_DSP_OP_OFDM_ZIP_4ANT     28u /* a0=raw_p16(0x4400/ant), a1=pair02(8K), a2=pair13(8K), a3=opt dc */
+#define S2_DSP_OP_OFDM_ROT_SLICE_DOUBT 29u /* dsp_rpc4d.bin only: as 22 with thr_i32 >> 16 = D; the 112 B of
                                              * doubts: a1 = words 0..15 (64 B, 32 B aligned), a3 = words 16..27
                                              * (48 B, 4 B aligned); a2 = 4352 B scratch (32 B aligned) */
 

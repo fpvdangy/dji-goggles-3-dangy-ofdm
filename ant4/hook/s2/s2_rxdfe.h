@@ -14,10 +14,32 @@
 #include "s2_l1c_amt_lite.h"
 
 #define S2_RXDFE_DUMP_FALLBACK 0x50020000u
+#define S2_DOOR2_BASE          0x52110000u
+#define S2_DOOR2_WR_CNT        (S2_DOOR2_BASE + 0xe4u)
+#define S2_DOOR2_RING_BASE     0x73200000u /* 4 x 256 KiB planar 16-bit rings (0x73200000..0x732fffff) */
+#define S2_DOOR2_LANE_STRIDE   0x00040000u /* 256 KiB = 65,536 complex 16-bit samples/lane */
+#define S2_DOOR2_RING_WORDS    0x00010000u /* 65,536 samples (power-of-2 & 0xffff wrap) */
 
 static inline int s2_amt_lite_active(void)
 {
     return (S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL) == S2_AMT_LITE_MAGIC);
+}
+
+static inline int s2_door2_active(void)
+{
+    if (!s2_amt_lite_active()) return 0;
+    uint32_t en     = S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL + offsetof(struct s2_amt_lite_mailbox, door2_en));
+    uint32_t rbase  = S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL + offsetof(struct s2_amt_lite_mailbox, door2_ring_base));
+    uint32_t stride = S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL + offsetof(struct s2_amt_lite_mailbox, door2_lane_stride));
+    uint32_t nw     = S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL + offsetof(struct s2_amt_lite_mailbox, door2_ring_words));
+    /* Require all four geometry words so older 0xd0-byte mailboxes (e.g. ant4u/ N3 diag at +0xcc) never false-match. */
+    return (en == 1u && rbase == S2_DOOR2_RING_BASE && stride == S2_DOOR2_LANE_STRIDE && nw == S2_DOOR2_RING_WORDS) ? 1 : 0;
+}
+
+static inline uint32_t s2_door2_write_samp(uint32_t ring_mask)
+{
+    uint32_t wr0 = S2_REG32(S2_AMT_LITE_MAILBOX_GLOBAL + offsetof(struct s2_amt_lite_mailbox, door2_wr0));
+    return (S2_REG32(S2_DOOR2_WR_CNT) - wr0) & ring_mask;
 }
 
 static inline int s2_amt_lite_rpc_fast(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
@@ -111,6 +133,22 @@ static inline void s2_rxdfe_stop(void)
 static inline uint32_t s2_rxdfe_write_ptr(void)
 {
     return S2_REG32(s2_rxdfe_dump_base() + 0x5cu);
+}
+
+/* Uniform live write-sample cursor for both Door 2 (0x521100e4) and DUMP_DMA (0x5002005c). */
+static inline int s2_rxdfe_read_wr_samp(uint32_t ring_base, uint32_t ring_len,
+                                        uint32_t ring_mask, int is_door2, uint32_t *out_samp)
+{
+    if (is_door2) {
+        if (out_samp) *out_samp = s2_door2_write_samp(ring_mask);
+        return 1;
+    }
+    uint32_t wp = s2_rxdfe_write_ptr();
+    if (wp >= ring_base && wp < ring_base + ring_len) {
+        if (out_samp) *out_samp = ((wp - ring_base) >> 3) & ring_mask;
+        return 1;
+    }
+    return 0;
 }
 
 static inline uint32_t s2_isqrt32(uint32_t x)

@@ -37,6 +37,7 @@ typedef struct {
     int             fd;
     unsigned int    iface;
     int             amt_lite;
+    int             door2;
     int             streaming;
     volatile int    stop_req;
     int             thread_started;
@@ -458,6 +459,8 @@ static inline int s2_ant_count_from_mode(int ant_mode) {
 #define S2_U_AMT_CAL_DCOC    10u
 static int g_s2_ucal;
 void s2_radio_set_upstream_cal(int on) { g_s2_ucal = on ? 1 : 0; }
+static int g_s2_no_door2;
+void s2_radio_set_no_door2(int no_door2) { g_s2_no_door2 = no_door2 ? 1 : 0; }
 
 static int env_off(const char *name) {
     const char *v = getenv(name);
@@ -714,13 +717,16 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
                 return -1;
             }
         }
-        if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE, (uint32_t)freq_mhz * 1000u,
 #if TG_TUNE_LAYOUT == 2
+        if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE, (uint32_t)freq_mhz * 1000u,
                    (ant_mask & 0xffffu) | (((uint32_t)radio_s2_lo_khz() & 0x7fffu) << 16),   /* bit 31 is "narrow" there */
-#else
-                   s2_amt_lite_cfg_arg(ant_mask, radio_s2_lo_khz()),
-#endif
                    (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
+#else
+        const int no_door2 = g_s2_no_door2 || env_off("OFDM_NO_DOOR2");
+        if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE, (uint32_t)freq_mhz * 1000u,
+                   s2_amt_lite_cfg_arg(ant_mask | (no_door2 ? S2_AMT_LITE_CFG_NO_DOOR2 : 0u), radio_s2_lo_khz()),
+                   (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
+#endif
             rsp.status != 0u) {
             fprintf(stderr, "s2_radio: AMT Lite CONFIGURE(%d MHz) failed st=0x%08x\n", freq_mhz, rsp.status);
             return -1;
@@ -1018,10 +1024,12 @@ int s2_radio_start(int two_ant, int auto_fe) {
         fprintf(stderr, "s2_radio: DEMOD_STREAM chunk of %u B, reading %u\n", rsp.v1, g_s2.chunk_sz);
     else if (g_s2.chunk_sz == (uint32_t)S2_DEMOD_CHUNK_DBT_SZ)
         fprintf(stderr, "s2_radio: DEMOD_STREAM with the slicer's doubts (%u B chunks)\n", g_s2.chunk_sz);
+    g_s2.door2 = (rsp.v2 & S2_DEMOD_RSP2_DOOR2) ? 1 : 0;
     fprintf(stderr,
-            "s2_radio: DEMOD_STREAM started (%d-ant track=%u slip=%d level=%d catchup=%d keep_shift=%d "
+            "s2_radio: DEMOD_STREAM started (%d-ant%s track=%u slip=%d level=%d catchup=%d keep_shift=%d "
             "skip_ahead=%d agc_peaks=%d dc_hole=%d%s)\n",
-            n_ants, (rsp.v3 >> 27) & 0x1fu,
+            n_ants, g_s2.door2 ? " door2-p16" : "",
+            (rsp.v3 >> 27) & 0x1fu,
             (rsp.v3 & S2_DEMOD_RSP_SLIP) ? 1 : 0,
             (rsp.v3 & S2_DEMOD_RSP_LEVEL) ? 1 : 0,
             (rsp.v3 & S2_DEMOD_RSP_CATCHUP) ? 1 : 0,
@@ -1048,6 +1056,10 @@ int s2_radio_start(int two_ant, int auto_fe) {
     }
     g_s2.thread_started = 1;
     return 0;
+}
+
+int s2_radio_is_door2(void) {
+    return g_s2.door2;
 }
 
 const struct s2_ofdm_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count) {

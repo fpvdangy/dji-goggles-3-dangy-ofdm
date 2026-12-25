@@ -67,7 +67,7 @@
 #define S2_DEMOD_NO_RELOCK           (1u << 27) /* S2_AP_RELOCK images: without the background search (s2_relock.h) */
 #define S2_DEMOD_GAIN_HOLD           (1u << 28) /* hold RX gain at a3 bits 24..31 (int8 dB), disable AGC */
 #define S2_DEMOD_HOLD_SHIFT          24u
-#define S2_DEMOD_HOLD_MIN            (-15)
+#define S2_DEMOD_HOLD_MIN            (-33)
 #define S2_DEMOD_HOLD_MAX            45
 #define S2_DEMOD_RSP_GAIN_HOLD       (1u << 11)
 #define S2_DEMOD_AGC_PEAKS           (1u << 29) /* AGC panic requires >=3/256 samples & >=2 ticks post-change */
@@ -75,6 +75,7 @@
 #define S2_DEMOD_RSP2_DC_HOLE        (1u << 0)
 #define S2_DEMOD_SKIP_AHEAD          (1u << 31) /* skip 2 banks before ring overrun mark instead of lapping */
 #define S2_DEMOD_RSP2_SKIP_AHEAD     (1u << 1)
+#define S2_DEMOD_RSP2_DOOR2          (1u << 2)  /* 1 = Door 2 4-ant planar 16-bit DMA active (12-bit RMS scale) */
 
 #define S2_OFDM_TELEM_ADDR            0x733f0100u
 #define S2_OFDM_TELEM_MAGIC           0x5332544du /* "S2TM" */

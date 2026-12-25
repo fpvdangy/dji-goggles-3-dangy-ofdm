@@ -351,6 +351,115 @@ def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4an
     asm.nop(2)
 
 
+def emit_sub_ofdm_zip_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_zip_4ant") -> None:
+    """
+    16-wide SIMD Door 2 4-antenna planar 16-bit -> dual 16-bit interleaved pair zipper!
+    Converts 4 planar 16-bit antenna buffers (`4 x 1,024 x 4 B`, stride `0x4400` = 17,408 B/ant)
+    into two 64B-aligned interleaved pair buffers (`8 KiB` each) matching `OP_OFDM_NCO_MIX_2ANT`
+    and `OP_OFDM_FFT1024_2ANT` directly (zero changes to downstream FFT/MRC/ROT_SLICE):
+      - `pair02_out_dmem` (`a1`): 1,024 interleaved `{ANT0, ANT2}` int16 pairs
+      - `pair13_out_dmem` (`a2`): 1,024 interleaved `{ANT1, ANT3}` int16 pairs
+
+    Inputs:
+      a0 = raw_p16_base_dmem (4B aligned; ANT0=+0x0000, ANT1=+0x4400, ANT2=+0x8800, ANT3=+0xCC00)
+      a1 = pair02_out_dmem   (64B aligned, 8 KiB)
+      a2 = pair13_out_dmem   (64B aligned, 8 KiB)
+      a3 = dc_dmem           (0 = no DC sub, else 64B-aligned 128 B = {dc02[64B], dc13[64B]})
+
+    Uses silicon-verified `LS0/LS1.vlddw{vu0/vu1}` + standalone `VB.vtransdw` (dist >= 4) + `vsub16`.
+    Schedule: 20 pkts / 16 samples x 64 iters x 2 pairs = ~2,630 pkts (~3.37 us/sym @ 780 MHz).
+    """
+    asm.label(label)
+    asm.mov32_r(0x40, "s0")               # s0 = 64 B for DC load
+    asm.mov32_r(0x40, "s1")               # s1 = 64 B (output vector stride)
+
+    # Load optional DC vectors dc02 -> vi11, dc13 -> vo2 (LS0 mode='s0' supports vo0..vo3!)
+    asm.cmp_eq_zero(3, pr=0)              # pr0 = (dc_dmem == 0)
+    asm.mov_d_to_r(5, 3)                  # r5 = dc_dmem (valid when !pr0)
+    asm.vmovi(0, 0)                       # vc0 = 0
+    asm.nop(2)
+    asm.br(f"{label}_nodc", cc="pr0")
+    asm.nop(2)
+    asm.vlddw(5, "vi11", mode="s0", unit=0)   # vi11 = dc02 (64 B)
+    asm.vlddw(5, "vo2",  mode="s0", unit=0)   # vo2  = dc13 (64 B)
+    asm.br(f"{label}_dcrd")
+    asm.nop(2)
+    asm.label(f"{label}_nodc")
+    asm.vfill(0, "vi11")                      # vi11 = 0
+    asm.vfill(0, "vo2")                       # vo2  = 0
+    asm.label(f"{label}_dcrd")
+
+    asm.mov32_r(0x10, "s0")               # s0 = 16 B (4 samples; 2 loads advance pointer by 32 B = 8 samples)
+
+    asm.mov32_d(0x4400, 9)                # a9  = lane stride (17,408 B)
+    asm.mov32_d(0x8800, 10)               # a10 = 2 * lane stride
+    asm.mov32_d(0xCC00, 11)               # a11 = 3 * lane stride
+    asm.mov32_d(63, 12)                   # a12 = 64 - 1 = 63 (64 iters x 16 samples = 1,024 samples)
+    asm.nop(4)
+
+    for pass_idx in (0, 1):
+        if pass_idx == 0:
+            # Pass 0: ANT0 (a0) + ANT2 (a0 + 0x8800) -> pair02 (a1), DC = vi11
+            asm.mov_a_to_a(5, 0)          # a5 = ANT0
+            asm.add(0, 10, 6)             # a6 = ANT2
+            asm.mov_d_to_r(4, 1)          # r4 = pair02_out
+            dc_reg = "vi11"
+        else:
+            # Pass 1: ANT1 (a0 + 0x4400) + ANT3 (a0 + 0xCC00) -> pair13 (a2), DC = vo2
+            asm.add(0, 9, 5)              # a5 = ANT1
+            asm.add(0, 11, 6)             # a6 = ANT3
+            asm.mov_d_to_r(4, 2)          # r4 = pair13_out
+            dc_reg = "vo2"
+        asm.nop(4)
+        asm.add_imm(5, 4, 7)              # a7 = srcA + 4
+        asm.add_imm(6, 4, 8)              # a8 = srcB + 4
+        asm.mov_d_to_r(0, 5)              # r0 = srcA + 0
+        asm.mov_d_to_r(1, 6)              # r1 = srcB + 0
+        asm.mov_lci0(12)                  # lci0 = 63
+        asm.nop(3)
+        asm.mov_d_to_r(2, 7)              # r2 = srcA + 4
+        asm.mov_d_to_r(3, 8)              # r3 = srcB + 4
+        asm.nop(2)
+
+        endl = f"{label}_p{pass_idx}_end"
+        asm.bkrep(endl)
+        # Group A (samples 0..7 -> vi8) + Group B (samples 8..15 -> vi10)
+        asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0, vu=0),
+                ca.enc_vlddw(1, "vi1", mode="s0", unit=1, vu=0))                 # pkt 0
+        asm.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0, vu=1),
+                ca.enc_vlddw(1, "vi1", mode="s0", unit=1, vu=1))                 # pkt 1
+        asm.pkt(ca.enc_vlddw(2, "vi2", mode="s0", unit=0, vu=0),
+                ca.enc_vlddw(3, "vi3", mode="s0", unit=1, vu=0))                 # pkt 2
+        asm.pkt(ca.enc_vlddw(2, "vi2", mode="s0", unit=0, vu=1),
+                ca.enc_vlddw(3, "vi3", mode="s0", unit=1, vu=1))                 # pkt 3
+        asm.vtransdw("vi0", "vi1", "vi2", "vi3", 0, "vi8", "vi9", 0)             # pkt 4: vecA[0..3,8..11]
+        asm.pkt(ca.enc_vlddw(0, "vi4", mode="s0", unit=0, vu=0),
+                ca.enc_vlddw(1, "vi5", mode="s0", unit=1, vu=0))                 # pkt 5
+        asm.pkt(ca.enc_vlddw(0, "vi4", mode="s0", unit=0, vu=1),
+                ca.enc_vlddw(1, "vi5", mode="s0", unit=1, vu=1))                 # pkt 6
+        asm.pkt(ca.enc_vlddw(2, "vi6", mode="s0", unit=0, vu=0),
+                ca.enc_vlddw(3, "vi7", mode="s0", unit=1, vu=0))                 # pkt 7
+        asm.vtransdw("vi0", "vi1", "vi2", "vi3", 2, "vi8", "vi9", 1)             # pkt 8: vecA[4..7,12..15] (dist=4!)
+        asm.pkt(ca.enc_vlddw(2, "vi6", mode="s0", unit=0, vu=1),
+                ca.enc_vlddw(3, "vi7", mode="s0", unit=1, vu=1))                 # pkt 9
+        asm.vtransdw("vi4", "vi5", "vi6", "vi7", 0, "vi10", "vi9", 0)            # pkt 10: vecB[0..3,8..11]
+        asm.vsub16("vi8", dc_reg, "vo0")                                         # pkt 11: vo0 = vecA - dc (dist=3!)
+        asm.nop(1)                                                               # pkt 12
+        asm.vstdw("vo0", 4, mode="s1")                                           # pkt 13: st vecA (dist=2!)
+        asm.vtransdw("vi4", "vi5", "vi6", "vi7", 2, "vi10", "vi9", 1)            # pkt 14: vecB[4..7,12..15] (dist=4!)
+        asm.nop(2)                                                               # pkt 15..16
+        asm.vsub16("vi10", dc_reg, "vo1")                                        # pkt 17: vo1 = vecB - dc (dist=3!)
+        asm.nop(1)                                                               # pkt 18
+        asm.label(endl)
+        asm.vstdw("vo1", 4, mode="s1")                                           # pkt 19: st vecB (dist=2!)
+        asm.nop(2)
+
+    asm.mov32_r(0x40, "s0")               # restore standard s0 = 64 B!
+    asm.nop(2)
+    asm.ret()
+    asm.nop(2)
+
+
 def emit_sub_ofdm_mrc4_combine(asm: ca.CevaAsm, label: str = "sub_ofdm_mrc4_combine") -> None:
     """
     Single-pass 16-wide VLIW 4-antenna per-subcarrier Q15 MRC combiner!
@@ -1638,6 +1747,57 @@ def verify_ofdm_kernels() -> None:
             gr, gi = struct.unpack_from("<hh", got_z, k * 4)
             assert (gr, gi) == (ar, ai), f"mrc4_combine mismatch @ k={k} (n={n_bins}): got={(gr,gi)} exp={(ar,ai)}"
     print(f"[PASS] sub_ofdm_mrc4_combine(1024x4): {steps_m4:4d} pkts (~{steps_m4/780.0:.2f} us @ 780 MHz), 0/1024 mismatches! (code={len(pmem_m4)} B)")
+
+    # ---- Test 8: sub_ofdm_zip_4ant (1024 x 4 planar int16 -> PAIR02 + PAIR13, unaligned + DC sub) ----
+    asm_z = ca.CevaAsm(0x000002D0)
+    asm_z.sp_init_dmem()
+    asm_z.vec_init(enable_stride=True, include_modg=True)
+    asm_z.mov32_r(0x20000, 5)
+    asm_z.nop(2)
+    asm_z.ldw(5, 0, post_inc=True, unsigned=False)
+    asm_z.ldw(5, 1, post_inc=True, unsigned=False)
+    asm_z.ldw(5, 2, post_inc=True, unsigned=False)
+    asm_z.ldw(5, 3, post_inc=True, unsigned=False)
+    asm_z.nop(4)
+    asm_z.call_label("sub_ofdm_zip_4ant")
+    asm_z.nop(2)
+    asm_z.halt()
+    emit_sub_ofdm_zip_4ant(asm_z)
+    pmem_z, words_z = asm_z.finalize()
+
+    p16_ants = [[(rng.randint(-2048, 2047), rng.randint(-2048, 2047)) for _ in range(1056)] for _ in range(4)]
+    p16_ants[0][0] = (-2048, 2047)
+    p16_ants[3][1023] = (2047, -2048)
+    dc02_z = (43, -19, -7, 112)
+    dc13_z = (-85, 64, 15, -31)
+    for align_off in (0, 4, 8, 12, 96):
+        for use_dc in (False, True):
+            sim_z = cs.CevaSim(words_z, base_addr=0x000002D0, strict_timing=True)
+            base_p16 = 0x38000
+            dc_addr = 0x2A000 if use_dc else 0
+            sim_z.load_bytes(0x20000, struct.pack("<4I", base_p16 + align_off, 0x2E000, 0x30000, dc_addr))
+            if use_dc:
+                sim_z.load_bytes(dc_addr, struct.pack("<4h", *dc02_z) * 8 + struct.pack("<4h", *dc13_z) * 8)
+            for a in range(4):
+                sim_z.load_bytes(base_p16 + a * 0x4400, _pack_iq(p16_ants[a]))
+            steps_z = sim_z.run(max_packets=30000)
+            got02 = sim_z.dump_bytes(0x2E000, 8192)
+            got13 = sim_z.dump_bytes(0x30000, 8192)
+            s_off = align_off >> 2
+            d02 = dc02_z if use_dc else (0, 0, 0, 0)
+            d13 = dc13_z if use_dc else (0, 0, 0, 0)
+            for k in range(1024):
+                a0 = p16_ants[0][s_off + k]
+                a1 = p16_ants[1][s_off + k]
+                a2 = p16_ants[2][s_off + k]
+                a3 = p16_ants[3][s_off + k]
+                e02 = struct.pack("<4h", _wrap16(a0[0] - d02[0]), _wrap16(a0[1] - d02[1]),
+                                  _wrap16(a2[0] - d02[2]), _wrap16(a2[1] - d02[3]))
+                e13 = struct.pack("<4h", _wrap16(a1[0] - d13[0]), _wrap16(a1[1] - d13[1]),
+                                  _wrap16(a3[0] - d13[2]), _wrap16(a3[1] - d13[3]))
+                assert got02[k * 8 : k * 8 + 8] == e02, f"zip_4ant pair02 mismatch @ k={k} off={align_off} dc={use_dc}"
+                assert got13[k * 8 : k * 8 + 8] == e13, f"zip_4ant pair13 mismatch @ k={k} off={align_off} dc={use_dc}"
+    print(f"[PASS] sub_ofdm_zip_4ant(1024x4, off=0/4/8/12/96 + DC sub): {steps_z:4d} pkts (~{steps_z/780.0:.2f} us @ 780 MHz), 0 mismatches! (code={len(pmem_z)} B)")
 
 
 if __name__ == "__main__":

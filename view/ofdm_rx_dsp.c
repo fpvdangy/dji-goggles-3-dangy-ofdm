@@ -973,7 +973,8 @@ void ofdm_dsp_push_doubts(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uin
         if (fe->seq_not >= 4) fe->seq_left = 0;
         if (fe->seq_left > 0) picture = !(fill || sync);
     }
-    const double err = (double)evm_q15 / 32768.0;
+    const int weightless = (!good && !fw_axes && evm_q15 == 0u);
+    const double err = weightless ? 2.0 : ((double)evm_q15 / 32768.0);
     fe->verdict = !good || (picture && err > bad_sym) ? 1 : picture ? 0 : -1;
     fe->verdict_err = picture ? err : 0.0;
     if (picture) {                                          /* (bad ones too, they are what the picture shows) */

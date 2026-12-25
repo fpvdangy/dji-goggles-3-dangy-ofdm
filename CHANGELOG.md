@@ -35,6 +35,16 @@ Versions marked `-experimental` are test builds: fly them only where losing the 
 - The IQ recorder says *SD card in use*, *No SD card* or *SD card full* instead of *Ready* when it cannot record.
 - Closing a page with OK no longer opens DJI's menu behind it, and a scan's end no longer flickers.
 
+### Radio: DSP, 4 antennas (earlynerd, #14)
+
+- **16-bit samples from all four antennas** on the Goggles 3 instead of 8-bit, on by default. *Steadier* keeps the 8-bit
+  path (its memory is taken), now with 12 dB more level before the cut to 8 bits. Off: `OFDM_NO_DOOR2=1`.
+- **Each antenna's external amplifier is bypassed on a strong signal**, so the gain goes from -33 to +45 dB (before: from
+  -15 dB). The Goggles N3 keeps its 8-bit samples and its own amplifier control, with the wider gain range.
+- Fixes for repeated stop and start, the level measurement, and false restarts from a single noisy symbol.
+- Bench-tested by earlynerd on a Goggles 3 in the upstream project. This merged version has not run on any goggles yet.
+- The receiver's front end is described in [SPARROW2_RXDFE.md](docs/SPARROW2_RXDFE.md).
+
 ### IQ stream (Spacebug, #13)
 
 - **IQ stream** in the menu and **Stream IQ while watching** (Advanced, off by default): raw samples, telemetry and logs

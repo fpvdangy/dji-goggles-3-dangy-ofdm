@@ -932,8 +932,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
         bpwr_est *= (vote_cnt > 0u) ? (889.0f / (float)(4u * vote_cnt)) : (889.0f / 112.0f);
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
+            const float decay = (d->sym_in >= 64u) ? 0.90f : 0.75f;
             for (int o = 0; o < 4; o++) {
-                d->ph_votes[o] = d->ph_votes[o] * 0.75f + ((o == off) ? 1.0f : 0.0f);
+                d->ph_votes[o] = d->ph_votes[o] * decay + ((o == off) ? 1.0f : 0.0f);
             }
         }
     } else {
@@ -2119,8 +2120,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         float delta_raw = g_raw * (1024.0f / 6.283185307f);
         float delta     = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
-        /* Stage D0.4 MOVE_MAX = 6.0 gap guard: large post-gap jump triggers immediate CP re-anchor */
-        if (s2_fabsf(delta_raw) > S2_DEMOD_MOVE_MAX && s2_fabsf(delta) > S2_DEMOD_MOVE_MAX * 0.5f) {
+        /* Stage D0.4 MOVE_MAX = 6.0 gap guard: require 2 consecutive good symbols (was_good) so a
+         * single isolated noise false-good (which snaps g_filt=g_raw above) cannot force a CP restart! */
+        if (was_good && s2_fabsf(delta_raw) > S2_DEMOD_MOVE_MAX && s2_fabsf(delta) > S2_DEMOD_MOVE_MAX * 0.5f) {
             d->timing_jump_req = 1u;
         } else {
             /* Hysteretic +-2 sample tracker: slip at +-1.35 (-> -+0.65, 0.70-sample hysteresis),
@@ -2285,8 +2287,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         d->bpwr_ref = (d->bpwr_ref > 0.0f) ? (d->bpwr_ref + 0.125f * (bpwr_est - d->bpwr_ref)) : bpwr_est;
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
+            const float decay = (d->sym_in >= 64u) ? 0.90f : 0.75f;
             for (int o = 0; o < 4; o++) {
-                d->ph_votes[o] = d->ph_votes[o] * 0.75f + ((o == off) ? 1.0f : 0.0f);
+                d->ph_votes[o] = d->ph_votes[o] * decay + ((o == off) ? 1.0f : 0.0f);
             }
         }
     }
@@ -2558,8 +2561,8 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         rot_pk[16 + p] = (uint32_t)(uint16_t)(rh_r[p] * sgn_h[1]) | ((uint32_t)(uint16_t)(rh_i[p] * sgn_h[1]) << 16);
     }
     const uint32_t *z_pk = (const uint32_t *)(const void *)(z_post + 2 * 27);
-    uint32_t pw_u32    = 0u;
-    uint32_t err_u32   = 0u;
+    uint64_t pw_u64    = 0ULL;
+    uint64_t err_u64   = 0ULL;
     uint32_t axes_cnt  = 0u;
     for (int i = 0; i < (int)S2_OFDM_POST_DATA_N; i++) {
         const uint32_t tag = post_half[i];
@@ -2570,18 +2573,22 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         int32_t ai = (im < 0) ? -im : im;
         uint8_t or0 = (ar > thr_q0) ? 1u : 0u;
         uint8_t oi0 = (ai > thr_q0) ? 1u : 0u;
-        pw_u32 += (uint32_t)(re * re + im * im);
+        pw_u64 += (uint64_t)(int64_t)re * (uint64_t)(int64_t)re +
+                  (uint64_t)(int64_t)im * (uint64_t)(int64_t)im;
         /* Axes test: min(|re|,|im|) < tan(22.5 deg) * max(|re|,|im|) (~100/241 = 0.4149) */
         int32_t hi_v = (ar > ai) ? ar : ai;
         int32_t lo_v = (ar < ai) ? ar : ai;
         if (lo_v * 241 < hi_v * 100) axes_cnt++;
         int32_t dr = ar - (or0 ? p_out : p_in);
         int32_t di = ai - (oi0 ? p_out : p_in);
-        err_u32 += (uint32_t)(dr * dr + di * di);
+        err_u64 += (uint64_t)(int64_t)dr * (uint64_t)(int64_t)dr +
+                   (uint64_t)(int64_t)di * (uint64_t)(int64_t)di;
     }
 
-    /* Convert Q0 power to Q8^2 units (x 65536) to stay unit-identical with d->pow_avg */
-    float pw_q8  = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
+    /* Convert Q0 power to Q8^2 units (x 65536) without libgcc __aeabi_ul2f (bare-metal CM7). */
+    const float pw_f  = (float)(uint32_t)(pw_u64 >> 32) * 4294967296.0f + (float)(uint32_t)pw_u64;
+    const float err_f = (float)(uint32_t)(err_u64 >> 32) * 4294967296.0f + (float)(uint32_t)err_u64;
+    float pw_q8  = (pw_f * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
     float bp_out = (d->pow_avg > 1.0f && d->bpwr_ref > 0.0f)
                  ? ((pw_q8 / d->pow_avg) * d->bpwr_ref) : bpwr;
     /* Update data pow_avg ONLY on good symbols so fades/noise never pull level off target
@@ -2603,7 +2610,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
     }
 
     const float sig_pw_q8 = rms_q8 * rms_q8;
-    float mean_err = ((float)err_u32 * 65536.0f) / ((float)S2_OFDM_POST_DATA_N * sig_pw_q8);
+    float mean_err = (err_f * 65536.0f) / ((float)S2_OFDM_POST_DATA_N * sig_pw_q8);
     if (good && mean_err < 0.015f && pil_q8 > 256.0f * 16.0f) {
         /* Self-calibrate pilot-to-data amplitude ratio in clean signal (noise < 1.5% of power) */
         float inst_r = s2_sqrtf(pw_q8) / pil_q8;

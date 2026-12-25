@@ -7,6 +7,7 @@
 
 int s2_amt_lite_init_afe(void);
 enum s2_amt_lite_status s2_amt_lite_measure_rc(uint32_t port, uint32_t *rc_code);
+uint32_t s2_amt_lite_rf_fem_b1(void);
 enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_tune *tune,
                                              uint32_t *rf_reg_check);
 enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_ant2_db,
