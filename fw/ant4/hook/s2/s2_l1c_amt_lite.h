@@ -25,7 +25,21 @@ enum s2_amt_lite_command {
     S2_AMT_LITE_SET_NCO = 8,         /* args: nco_step, 0, 0 */
     S2_AMT_LITE_SET_RX_TRIM = 9,     /* args: packed 4 x int8 Band 4 LUT step trims (A0..A3), 0, 0 */
     S2_AMT_LITE_CAL_DCOC = 10,       /* args: ant_mask (0=active), mode (0=cal, 1=reset 0x08), 0 */
+    /* 20..23 are the N3's (ant4u/) */
+    S2_AMT_LITE_ANT_SIDES = 24,      /* ours. args: S2_ANT_SIDES_*, 0, 0. Kept until the image is loaded anew */
 };
+
+/* The Goggles 3 have six antennas for four receivers: ANT2 (left) and ANT3 (right) each have a switch between a fold-out
+ * antenna and one in the headband. RF GPIO 16 high: the left headband one; 17 low: the right headband one (the two are
+ * wired the other way round, as tinkerglass-mod-analog found, hook/hook.c hb_pin). */
+#define S2_ANT_SIDES_FOLD_OUT 0u
+#define S2_ANT_SIDES_LEFT_HB  1u   /* bit 0: left on the headband */
+#define S2_ANT_SIDES_RIGHT_HB 2u   /* bit 1: right on the headband */
+#define S2_ANT_SIDES_AS_WAS   4u   /* what the image did before this command */
+static inline uint32_t s2_ant_sides_pins(uint32_t sides) /* 0x5200c818 bits 0 and 1 */
+{
+    return ((sides & S2_ANT_SIDES_LEFT_HB) ? 1u : 0u) | ((sides & S2_ANT_SIDES_RIGHT_HB) ? 0u : 2u);
+}
 
 enum s2_amt_lite_state {
     S2_AMT_LITE_IDLE = 0,

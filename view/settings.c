@@ -55,6 +55,7 @@ static const char *const WEIGHTS[] = { "Off", "On", "Faster", "On + corrected", 
 static const char *const HOLD[] = { "Search page at once", "Last picture 5 s", "Last picture 8 s", "Last picture 15 s",
                                     "Last picture 30 s", "Last picture always", NULL };
 static const int HOLD_S[] = { 0, 5, 8, 15, 30, -1 };
+static const char *const SIDE_ANT[] = { "Fold-out", "Left headband", "Right headband", "Headband", "As before", NULL };
 static const char *const VIDEO_MODE[] = { "Auto", "720p60", "1080p30", "540p90", "540p90 crop", "540p60", NULL };
 static const char *const BROKEN[] = { "Show", "Soften", "Hide", "Soften + hide", "Hide rows", "Hide (cells)", NULL };
 static const char *const IQ_FORMAT[] = {
@@ -137,6 +138,7 @@ void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
 #endif
     s->soft_reacq = 0;
     s->carrier_marks = 1;
+    s->side_ant = 0;
     s->hide_odd = 0;
     s->agc_max = 0;
     s->lo_offset = OFDM_LO_OFFSET_4ANT;
@@ -202,6 +204,7 @@ void ofdm_settings_read(const char *path, ofdm_settings_t *s) {
     FLAG("soft_reacq", soft_reacq);
     FLAG("carrier_marks", carrier_marks);
     FLAG("hide_odd", hide_odd);
+    PICK("side_ant", side_ant, SIDE_ANT);
     if (get(&c, "agc_max", v, sizeof v)) s->agc_max = atoi(v);
     if (get(&c, "pll_ahead", v, sizeof v)) { const int k = atoi(v); if (k >= 0 && k <= 3000) s->pll_ahead = k; }
     if (get(&c, "pll_pct", v, sizeof v)) { const int k = atoi(v); if (k >= 50 && k <= 99) s->pll_pct = k; }

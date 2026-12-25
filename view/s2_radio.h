@@ -78,6 +78,9 @@ int s2_radio_start(int two_ant, int auto_fe);
 
 /* 1: the images are those of fw/ant4w/, which say in the start's answer whether the samples come as 16 bits (for the log). */
 void s2_radio_set_bits16(int on);
+/* Which antennas the left and the right receiver use, from the next tune on (S2_ANT_SIDES_* of fw/ant4/hook/s2/
+ * s2_l1c_amt_lite.h: bit 0 left headband, bit 1 right headband, 4 as before); -1: not asked for, for images without it */
+void s2_radio_set_ant_sides(int sides);
 /* 0: 32-symbol radio chunks (as released), 1: 8 (DSP race), 2: 4 (DSP ultra). Images without them answer 32 */
 void s2_radio_set_chunk(int mode);
 

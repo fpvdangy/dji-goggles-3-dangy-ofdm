@@ -82,6 +82,7 @@ typedef struct {
     int lo_offset;   /* DSP 4 antennas (ours): the LO this many kHz from the channel, OFDM_LO_OFFSET_4ANT unless dev.conf
                      * lo_offset= replaces it (view/load.h) */
     int carrier_marks; /* dev.conf carrier_marks=0 turns it off: ofdm_dsp_set_carrier_marks (bad_carriers.h) */
+    int side_ant;   /* dev.conf side_ant: S2_ANT_SIDES_* (s2_radio_set_ant_sides), 0 = both fold-out antennas */
     int hide_odd;   /* dev.conf hide_odd=1: Hide raises a row's doubt by its impossibly coded blocks (ofdm_conceal.h odd_rows) */
     int iq_format;  /* TGIQ_MODE_* (iq_capture.h): 0=27M MRC, 1=27M 1-Ant, 2=20.48M IQ44, 3=30.72M IQ44, 4=15.36M IQ8x4 */
     int iq_fast_gain; /* 1 = hardware fast AGC enabled in IQ Capture mode */

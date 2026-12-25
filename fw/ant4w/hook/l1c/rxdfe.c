@@ -3,6 +3,7 @@
 #include "../s2/s2_cm7.h"
 #include "../s2/s2_hw.h"
 #include "rxdfe.h"
+#include "rfic.h"
 
 #define RXDFE_GLOB_BASE   0x52040000u
 #define RXDFE_LANE0_BASE  0x52041000u
@@ -325,6 +326,11 @@ static void fire_rxdfe_sequencer(uint32_t ant_mask)
         0x38800001u | m, 0x30010a8cu | m, 0x3800000au | m, 0x10000000u,
         0x00000001u, 0x00000001u,
     };
+    if (s2_amt_lite_rf_sides() != S2_ANT_SIDES_AS_WAS) { /* 0x21nn: nn = 2 * (pin - 16) + level */
+        const uint32_t pins = s2_ant_sides_pins(s2_amt_lite_rf_sides());
+        seq_on[1] = 0x21000001u | ((pins & 1u) << 16);
+        seq_on[2] = 0x21020001u | ((pins >> 1) << 16);
+    }
     for (uint32_t i = 0u; i < 14u; i++) {
         S2_REG32(MDM_SEQ0_RAM + i * 4u) = seq_on[i];
     }

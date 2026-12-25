@@ -30,7 +30,7 @@
 /* Keys that only dev.conf sets: a value of them left in the menu's file from an older version counts for nothing */
 static const char *const OFDM_DEV_KEYS[] = {
     "rx_log", "pair", "ant_fast", "look_short", "c2d", "panel_rows", "panel_90", "direct", "pll_lock", "inline_row", "gain", "weights",
-    "follow", "follow_fast", "steady", "follow_fix", "hide", "conceal", "rec_switch", "lost", "testmode", "watch_storm", "fly_keep", "soft_reacq", "carrier_marks", "agc_max", "pll_ahead", "pll_pct", "lo_offset", "hide_odd", "iq_rec", "iq_ant", "iq_gain", "iq_net", "iq_port", "iq_format", "iq_fast_gain",
+    "follow", "follow_fast", "steady", "follow_fix", "hide", "conceal", "rec_switch", "lost", "testmode", "watch_storm", "fly_keep", "soft_reacq", "carrier_marks", "agc_max", "pll_ahead", "pll_pct", "lo_offset", "side_ant", "hide_odd", "iq_rec", "iq_ant", "iq_gain", "iq_net", "iq_port", "iq_format", "iq_fast_gain",
     "iq_ram_mb", "iq_bits", "convert", NULL
 };
 

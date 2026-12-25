@@ -5575,6 +5575,7 @@ int main(int argc, char **argv) {
             }
             s2_radio_set_bits16(wide);
             s2_radio_set_chunk(wide || TG_PANEL_FIXED ? 0 : set.race);
+            s2_radio_set_ant_sides(TG_PANEL_FIXED || l1c_path != l1c_std ? -1 : set.side_ant);    /* Goggles 3, our L1C */
             if (set.race && !wide) fprintf(stderr, "open_ofdm (s2): race mode: %s (%d-symbol chunks)\n", set.race == 2 ? "ultra" : "race", set.race == 2 ? 4 : 8);
             if (fol && ofdm_dsp4_doubts(&set)) fprintf(stderr, "open_ofdm (s2): with the slicer's doubts (%s)\n", files.rpc);
             files.ants = 4;

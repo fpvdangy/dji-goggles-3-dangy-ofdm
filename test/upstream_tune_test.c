@@ -119,6 +119,17 @@ int main(void) {
     CHECK(amt(2) == S2_AMT_LITE_CONFIGURE && amt_a2(2) == 0xff97000fu && s2_amt_lite_cfg_lo_off(amt_a2(2)) == -105);
     lo_khz = 0;
 
+    /* the side antennas (view.c asks our images only): right before START, and nothing without the choice */
+    {
+        int plain = 0, k, at = -1, st = -1;
+        (void)tune();
+        for (k = 0; amt(k); k++) plain += amt(k) == (int)S2_AMT_LITE_ANT_SIDES_OP;
+        s2_radio_set_ant_sides(3);
+        (void)tune();
+        for (k = 0; amt(k); k++) { if (amt(k) == (int)S2_AMT_LITE_ANT_SIDES_OP) at = k; if (amt(k) == S2_AMT_LITE_START) st = k; }
+        CHECK(plain == 0 && at >= 0 && st == at + 1 && amt_a1(at) == 3u);
+        s2_radio_set_ant_sides(-1);
+    }
     remove("upstream_tune_test.amt");
     g_s2.fd = -1;
     printf(fails ? "%d FAILED\n" : "upstream_tune: ok\n", fails);

@@ -660,6 +660,25 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
     return S2_AMT_LITE_OK;
 }
 
+static uint32_t g_ant_sides;    /* S2_ANT_SIDES_AS_WAS from main(): this image has no .data */
+
+uint32_t s2_amt_lite_rf_sides(void) { return g_ant_sides; }
+
+/* The two antenna switches (RF GPIO 16 and 17); the other pins of the word stay as they are */
+static void rf_sides_write(void)
+{
+    S2_REG32(0x40005110u) = 0x00010060u; /* their pads, routed to the radio's GPIO as DJI's L1C has them */
+    S2_REG32(0x40005114u) = 0x00010060u;
+    S2_REG32(0x5200c818u) = (S2_REG32(0x5200c818u) & ~3u) | s2_ant_sides_pins(g_ant_sides);
+    cm7_dsb();
+}
+
+void s2_amt_lite_rf_set_sides(uint32_t sides, int running)
+{
+    g_ant_sides = sides;
+    if (running && sides != S2_ANT_SIDES_AS_WAS) rf_sides_write();
+}
+
 /* Band 4 (5.8 GHz) RFIC0 (ANT0/ANT1) + RFIC1 (ANT2/ANT3) strictly RX-only tune & enable. */
 enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_tune *tune,
                                              uint32_t *rf_reg_check)
@@ -689,6 +708,7 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
     S2_REG32(0x5200c870u) = 0u;
     S2_REG32(0x5200c814u) = fem_rx_b1;
     S2_REG32(0x5200c818u) = fem_rx_b2;
+    if (g_ant_sides != S2_ANT_SIDES_AS_WAS) rf_sides_write();
     S2_REG32(0x5200c82cu) = 0x000000f0u;
     for (uint32_t lane = 0u; lane < 4u; lane++) {
         if (mask & (1u << lane)) rx_adc_enable_lane(lane, 1);

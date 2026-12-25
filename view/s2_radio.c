@@ -462,8 +462,30 @@ static int g_s2_ucal;
 void s2_radio_set_upstream_cal(int on) { g_s2_ucal = on ? 1 : 0; }
 static int g_s2_bits16;
 void s2_radio_set_bits16(int on) { g_s2_bits16 = on ? 1 : 0; }
+#define S2_AMT_LITE_ANT_SIDES_OP 24u            /* as fw/ant4/hook/s2/s2_l1c_amt_lite.h S2_AMT_LITE_ANT_SIDES */
+static int g_s2_ant_sides = -1;
+void s2_radio_set_ant_sides(int sides) { g_s2_ant_sides = sides >= 0 && sides <= 4 ? sides : -1; }
 static int g_s2_chunk_mode;                     /* 0: 32-symbol chunks, 1: 8 (race), 2: 4 (race ultra) */
 void s2_radio_set_chunk(int mode) { g_s2_chunk_mode = mode < 0 ? 0 : mode > 2 ? 2 : mode; }
+
+/* Before START: the side receivers' antennas. A refusal costs only the choice, not the picture */
+static void s2_ant_sides_set(void) {
+    struct s2_usb_rsp r;
+    if (g_s2_ant_sides < 0) return;
+    if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_ANT_SIDES_OP, (uint32_t)g_s2_ant_sides, 0u, 0u, &r, NULL, 0u) != 0 || r.status != 0u)
+        fprintf(stderr, "s2_radio: side antennas: not taken\n");
+}
+
+/* After START: the switches as they are now */
+static void s2_ant_sides_log(void) {
+    struct s2_usb_rsp sw, l, rt;
+    if (g_s2_ant_sides < 0) return;
+    if (s2_rpc(g_s2.fd, S2_USB_OP_READ32, 0x5200c818u, 0u, 0u, 0u, &sw, NULL, 0u) != 0 || sw.status != 0u ||
+        s2_rpc(g_s2.fd, S2_USB_OP_READ32, 0x40005110u, 0u, 0u, 0u, &l, NULL, 0u) != 0 || l.status != 0u ||
+        s2_rpc(g_s2.fd, S2_USB_OP_READ32, 0x40005114u, 0u, 0u, 0u, &rt, NULL, 0u) != 0 || rt.status != 0u) return;
+    fprintf(stderr, "s2_radio: side antennas: %d asked, now left %s, right %s (5200c818=%02x, pads %08x %08x)\n", g_s2_ant_sides,
+            sw.v0 & 1u ? "headband" : "fold-out", sw.v0 & 2u ? "fold-out" : "headband", sw.v0, l.v0, rt.v0);
+}
 
 static int env_off(const char *name) {
     const char *v = getenv(name);
@@ -736,6 +758,7 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
         s2_n3_adc_set();
         s2_n3_lna_set(freq_mhz);
 #endif
+        s2_ant_sides_set();
         if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_START, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 ||
             rsp.status != 0u) {
             fprintf(stderr, "s2_radio: AMT Lite START failed st=0x%08x\n", rsp.status);
@@ -752,6 +775,7 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
         const uint32_t tuned_lo_khz   = rsp.v1;
         const uint32_t tuned_nco_step = rsp.v2;
         usleep(5000);
+        s2_ant_sides_log();
 #if TG_TUNE_LAYOUT == 2
         if (getenv("OFDM_DC_DIAG")) s2_n3_dc_diag(ant_mask);
 #endif
