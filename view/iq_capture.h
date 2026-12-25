@@ -58,10 +58,39 @@ typedef struct __attribute__((packed)) {
 #define TGIQ_PULL_RADIO_BIN 0x0001u /* + DJI diag stream and radio-firmware binaries (~200 MB a session) */
 #define TGIQ_PULL_FLIGHT    0x0002u /* + flight-controller logs (gls_flyctrl, can be ~700 MB) */
 #define TGIQ_PULL_PREV      0x0004u /* + the previous power-on session too */
+#define TGIQ_PULL_ALL       0x0008u /* everything kept: every /blackbox flight session (radio and flight-controller logs
+                                       included), all crash and watchdog reports, the SD card's log folder. Can be GBs.
+                                       A goggles build without it sends the current session, as for 0 */
 
 typedef struct __attribute__((packed)) {
     uint32_t flags;
 } tgiq_cmd_pull_t;
+
+/* TGIQ_CMD_QUIET (Client -> Server, 4 B): what this connection is not sent until the next QUIET. HELLO, SESSION, INFO,
+ * STAT, PONG and log pulls are always sent. A new connection starts quiet (TGIQ_QUIET_DEFAULT: no IQ, no log): a client
+ * that wants them sends QUIET with 0 (the log then starts with its last 16 KiB). Before this, every connection got IQ
+ * and log at once; a client written for that gets only status now. A server without QUIET ignores the packet. */
+#define TGIQ_QUIET_IQ  0x0001u
+#define TGIQ_QUIET_LOG 0x0002u
+#define TGIQ_QUIET_DEFAULT (TGIQ_QUIET_IQ | TGIQ_QUIET_LOG)
+#define TGIQ_CMD_QUIET 18
+
+/* Record Logs (log_rec.h): the goggles write their live log to a file (SD card OpenOFDM/logs, else data/open_ofdm/logs).
+ * CMD_LOGREC changes the LOGREC_* bits of mask to those of value: LOGREC_ON 1 records now, LOGREC_RXLOG 2 radio detail
+ * (dev.conf rx_log, from the next start of the view), LOGREC_AUTO 4 records at every start (dev.conf log_rec); the last
+ * two stay over power cycles. The server answers LOGREC_STATE, also after HELLO and every 2 s. Older servers ignore it. */
+#define TGIQ_CMD_LOGREC       19
+#define TGIQ_PKT_LOGREC_STATE 20
+typedef struct __attribute__((packed)) { uint32_t mask, value; } tgiq_cmd_logrec_t;
+typedef struct __attribute__((packed)) {
+    uint32_t flags;      /* LOGREC_ON | RXLOG | AUTO | RXLOG_NOW (8: radio detail in effect now) | SD (16: the file is on the card) */
+    uint32_t error;      /* 0, or 1: dev.conf could not be written */
+    uint64_t bytes;      /* written to the current file */
+    char     path[160];  /* the current file, "" when not recording */
+} tgiq_logrec_state_t;
+typedef struct __attribute__((packed)) {
+    uint32_t flags;
+} tgiq_cmd_quiet_t;
 
 typedef struct __attribute__((packed)) {
     uint32_t id;
@@ -80,6 +109,14 @@ typedef struct __attribute__((packed)) {
     uint32_t errors;
     uint64_t bytes;
 } tgiq_pull_done_t;
+/* tgiq_pkt_hdr_t.flags of PULL_DONE: the pull was refused (files 0) because the goggles showed a live picture in the last
+ * 2 s; a log pull never competes with flying. Older servers never set it. */
+#define TGIQ_PULL_F_REFUSED_LIVE 0x0001u
+
+/* Announce (iq_net=1, Wi-Fi only, while no client is connected): every 2 s the server sends its discovery answer
+ * "TGIQ! <ip> <port> <ch> <freq> <mode>\n" unasked, from UDP TGIQ_DISC_PORT to TGIQ_DISC_PORT of the Wi-Fi neighbours it
+ * knows (its ARP table: on a phone's hotspot, the phone), the subnet's .1 and the subnet broadcast. A client listens on
+ * UDP TGIQ_DISC_PORT; it need not search. */
 
 /* tgiq_pkt_hdr_t.flags of HELLO / INFO */
 #define TGIQ_INFO_F_VIDEO 0x0001u /* video mode: the stream is what the video receiver decodes; TUNE, GAIN and
@@ -157,6 +194,8 @@ _Static_assert(sizeof(tgiq_session_t) == 32u, "tgiq_session_t must be 32 bytes")
 
 /* 1: also over the network (dev.conf iq_net=1), without a password; 0, the default: USB-C link and this device only */
 void iq_capture_net(int on);
+/* The view calls this for every picture it shows: log pulls wait while pictures come (TGIQ_PULL_F_REFUSED_LIVE) */
+void iq_capture_picture(void);
 
 /* view.c: Analog wants the radio: the program ends; and the way out, which leaves the radio to Analog then */
 void viewer_analog_round(void);
@@ -180,6 +219,9 @@ void iq_log_tee_start(void);
 /* ---- iq_diag.c: goggles diagnostics for IQ clients ---- */
 /* Append text to the streamed log ring only (not to open_ofdm.log on the goggles' nearly full /data). */
 void iq_log_write(const char *b, size_t n);
+/* The live log ring for Record Logs (log_rec.c): bytes ever written; the next bytes from *pos (skipping what was lost) */
+uint64_t iq_log_head(void);
+size_t   iq_log_read(uint64_t *pos, char *out, size_t cap);
 /* Telemetry thread: while iq_diag_set_clients(n>0), one "tele:" line a second plus new lines of the goggles' logs. */
 void iq_diag_start(void);
 void iq_diag_set_clients(int n);

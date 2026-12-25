@@ -9,6 +9,7 @@
 #include "iq_capture.h"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -39,6 +40,7 @@
 #include "../paths.h"
 
 #include "ch_memo.h"
+#include "log_rec.h"
 #include "hud.h"
 #include "load.h"
 #include "session_log.h"
@@ -122,6 +124,7 @@ typedef struct {
     int             video_mode;
     uint64_t        radio_frames;  /* frames the radio delivered (atomic) */
     uint64_t        log_pos;       /* how much of the log ring this client has been sent */
+    uint32_t        quiet;         /* TGIQ_QUIET_* in force; a new client starts at TGIQ_QUIET_DEFAULT */
     iq_pull_t      *pull;          /* log pull in progress (writer thread only) */
     uint32_t        req_pull;      /* TGIQ_PULL_* flags | 0x80000000 when requested; under mu */
 } iq_cap_ctx_t;
@@ -176,6 +179,23 @@ static size_t iq_log_take(uint64_t *pos, char *out, size_t cap) {
     *pos += n;
     pthread_mutex_unlock(&g_log_mu);
     return n;
+}
+
+uint64_t iq_log_head(void) {
+    pthread_mutex_lock(&g_log_mu);
+    const uint64_t w = g_log_wr;
+    pthread_mutex_unlock(&g_log_mu);
+    return w;
+}
+size_t iq_log_read(uint64_t *pos, char *out, size_t cap) { return iq_log_take(pos, out, cap); }
+
+static int send_pkt(int fd, int is_sock, uint16_t type, uint16_t flags, const void *payload, uint32_t len, volatile int *stop_flag);
+static int send_logrec_state(int wfd, int is_sock, uint32_t error, volatile int *stop_flag) {
+    tgiq_logrec_state_t s;
+    memset(&s, 0, sizeof s);
+    s.flags = log_rec_state(&s.bytes, s.path, sizeof s.path);
+    s.error = error;
+    return send_pkt(wfd, is_sock, TGIQ_PKT_LOGREC_STATE, 0, &s, sizeof s, stop_flag);
 }
 
 static void *iq_log_tee_thread(void *arg) {
@@ -418,6 +438,60 @@ static int open_tcp_listener(int port) {
     return fd;
 }
 
+static volatile uint64_t g_picture_us;           /* when the view last showed a picture (0: never) */
+void iq_capture_picture(void) { __atomic_store_n(&g_picture_us, now_us(), __ATOMIC_RELAXED); }
+static int picture_live(void) {
+    const uint64_t t = __atomic_load_n(&g_picture_us, __ATOMIC_RELAXED);
+    return t && now_us() - t < 2000000u;
+}
+
+/* Announce: the discovery answer, unasked, to the Wi-Fi neighbours, the subnet's .1 and its broadcast (iq_capture.h) */
+static void announce_to(int fd, uint32_t ip_be, const char *msg, int len) {
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(TGIQ_DISC_PORT);
+    to.sin_addr.s_addr = ip_be;
+    (void)sendto(fd, msg, (size_t)len, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to);
+}
+static void announce(iq_cap_ctx_t *ctx) {
+    static uint64_t last;
+    const uint64_t t = now_us();
+    if (!g_iq_net || ctx->ls_udp < 0 || t - last < 2000000u) return;
+    last = t;
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) != 0) return;
+    pthread_mutex_lock(&ctx->mu);
+    const int freq = ctx->cur_freq_mhz, mode = ctx->cur_mode_id, port = ctx->tcp_port;
+    pthread_mutex_unlock(&ctx->mu);
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask || strncmp(i->ifa_name, "wlan", 4)) continue;
+        const uint32_t ip = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+        const uint32_t mask = ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr;
+        char ips[INET_ADDRSTRLEN], msg[128];
+        inet_ntop(AF_INET, &ip, ips, sizeof ips);
+        const int len = snprintf(msg, sizeof msg, "TGIQ! %s %d %s %d %d\n", ips, port, ofdm_ch_label(freq), freq, mode);
+        if (len <= 0) continue;
+        const uint32_t net = ip & mask, dot1 = net | htonl(1u), bcast = net | ~mask;
+        if (dot1 != ip) announce_to(ctx->ls_udp, dot1, msg, len);
+        announce_to(ctx->ls_udp, bcast, msg, len);
+        FILE *arp = fopen("/proc/net/arp", "r");   /* "IP HWtype Flags HWaddress Mask Device": complete entries on this interface */
+        if (arp) {
+            char line[256], a[64], hw[32], fl[16], mac[32], mk[16], dev[32];
+            if (fgets(line, sizeof line, arp)) {
+                while (fgets(line, sizeof line, arp)) {
+                    if (sscanf(line, "%63s %31s %15s %31s %15s %31s", a, hw, fl, mac, mk, dev) != 6) continue;
+                    struct in_addr n;
+                    if (strcmp(dev, i->ifa_name) || strtoul(fl, NULL, 16) == 0 || inet_pton(AF_INET, a, &n) != 1) continue;
+                    if (n.s_addr != dot1 && n.s_addr != ip && (n.s_addr & mask) == net) announce_to(ctx->ls_udp, n.s_addr, msg, len);
+                }
+            }
+            fclose(arp);
+        }
+    }
+    freeifaddrs(ifs);
+}
+
 static int open_udp_discovery(int port) {
     if (!g_iq_net) return -1;                   /* nothing to be found on the network */
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -606,6 +680,7 @@ static void close_client_locked(iq_cap_ctx_t *ctx) {
     ctx->client_desc[0] = 0;
     ctx->tx_mbps = 0.0;
     ctx->req_pull = 0;
+    ctx->quiet = TGIQ_QUIET_DEFAULT;
     iq_diag_set_clients(0);
 }
 
@@ -639,6 +714,18 @@ static int poll_client_commands(iq_cap_ctx_t *ctx, int rfd, int wfd, int is_sock
                 memcpy(&cp, pl, sizeof cp);
                 tgiq_pkt_pong_t pong = { .t_client_us = cp.t_client_us, .t_goggles_us = now_us() };
                 if (send_pkt(wfd, is_sock, TGIQ_PKT_PONG, 0, &pong, sizeof pong, ctx->stop_flag) < 0) return -1;
+            } else if (h.type == TGIQ_CMD_QUIET && h.len >= sizeof(tgiq_cmd_quiet_t)) {
+                tgiq_cmd_quiet_t cq;
+                memcpy(&cq, pl, sizeof cq);
+                const uint32_t q = cq.flags & (TGIQ_QUIET_IQ | TGIQ_QUIET_LOG);
+                if ((ctx->quiet & TGIQ_QUIET_LOG) && !(q & TGIQ_QUIET_LOG)) ctx->log_pos = iq_log_backlog_start();
+                ctx->quiet = q;
+            } else if (h.type == TGIQ_CMD_LOGREC && h.len >= sizeof(tgiq_cmd_logrec_t)) {
+                tgiq_cmd_logrec_t cl;
+                memcpy(&cl, pl, sizeof cl);
+                const int rc = log_rec_set(cl.mask & LOGREC_SETTABLE, cl.value);
+                fprintf(stderr, "open_ofdm_iq: Record Logs set mask=0x%x value=0x%x%s\n", cl.mask, cl.value, rc ? " (dev.conf write failed)" : "");
+                if (send_logrec_state(wfd, is_sock, rc ? 1u : 0u, ctx->stop_flag) < 0) return -1;
             } else if (h.type == TGIQ_CMD_PULL_LOGS && h.len >= sizeof(tgiq_cmd_pull_t)) {
                 tgiq_cmd_pull_t cp;
                 memcpy(&cp, pl, sizeof cp);
@@ -702,6 +789,7 @@ static void accept_new_clients(iq_cap_ctx_t *ctx) {
     const int has_client = (ctx->client_kind != IQ_CLIENT_NONE);
     pthread_mutex_unlock(&ctx->mu);
     if (has_client) return;
+    announce(ctx);
 
     /* 1. Check Tinkerglass USB-C Link Stream (`run/open_ofdm/stream.sock`) */
     if (ctx->ls_stream >= 0) {
@@ -714,6 +802,7 @@ static void accept_new_clients(iq_cap_ctx_t *ctx) {
             ctx->client_wfd  = sfd;
             snprintf(ctx->client_desc, sizeof ctx->client_desc, "USB-C LINK STREAM");
             ctx->rd = ctx->wr;
+            ctx->quiet = TGIQ_QUIET_DEFAULT;
             ctx->sent_frames = 0;
             ctx->sent_samples = 0;
             ctx->sent_bytes = 0;
@@ -748,6 +837,7 @@ static void accept_new_clients(iq_cap_ctx_t *ctx) {
                     ctx->client_wfd  = wfd;
                     snprintf(ctx->client_desc, sizeof ctx->client_desc, "USB-C BULK");
                     ctx->rd = ctx->wr;
+                    ctx->quiet = TGIQ_QUIET_DEFAULT;
                     ctx->sent_frames = 0;
                     ctx->sent_samples = 0;
                     ctx->sent_bytes = 0;
@@ -780,6 +870,7 @@ static void accept_new_clients(iq_cap_ctx_t *ctx) {
             ctx->client_wfd  = cfd;
             snprintf(ctx->client_desc, sizeof ctx->client_desc, "TCP %s", ip);
             ctx->rd = ctx->wr;
+            ctx->quiet = TGIQ_QUIET_DEFAULT;
             ctx->sent_frames = 0;
             ctx->sent_samples = 0;
             ctx->sent_bytes = 0;
@@ -862,7 +953,7 @@ static void *iq_writer_thread(void *arg) {
         /* nothing to send: wait for a frame (or 20 ms, for commands, STAT and the log) */
         uint32_t want_pull = ctx->req_pull;
         ctx->req_pull = 0;
-        if (!send_info && !ctx->pull && !want_pull && ctx->rd == __atomic_load_n(&ctx->wr, __ATOMIC_ACQUIRE) && !iq_log_pending(ctx->log_pos)) {
+        if (!send_info && !ctx->pull && !want_pull && ctx->rd == __atomic_load_n(&ctx->wr, __ATOMIC_ACQUIRE) && ((ctx->quiet & TGIQ_QUIET_LOG) || !iq_log_pending(ctx->log_pos))) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 20000000L;
@@ -881,7 +972,7 @@ static void *iq_writer_thread(void *arg) {
         if (ctx->rd != __atomic_load_n(&ctx->wr, __ATOMIC_ACQUIRE)) {
             const iq_slot_t *src = &ctx->ring[ctx->rd % IQ_RING_SLOTS];
             local_slot->len = src->len;
-            memcpy(local_slot->data, src->data, src->len);
+            if (!(ctx->quiet & TGIQ_QUIET_IQ)) memcpy(local_slot->data, src->data, src->len);   /* quiet: dropped unread */
             __atomic_store_n(&ctx->rd, ctx->rd + 1u, __ATOMIC_RELEASE);
             have_frame = 1;
         }
@@ -902,7 +993,8 @@ static void *iq_writer_thread(void *arg) {
             if (ptype == TGIQ_PKT_HELLO) {
                 tgiq_session_t ses;
                 iq_diag_session(&ses);
-                if (send_pkt(wfd, is_sock, TGIQ_PKT_SESSION, 0, &ses, sizeof ses, ctx->stop_flag) < 0) {
+                if (send_pkt(wfd, is_sock, TGIQ_PKT_SESSION, 0, &ses, sizeof ses, ctx->stop_flag) < 0
+                    || send_logrec_state(wfd, is_sock, 0, ctx->stop_flag) < 0) {
                     iq_drop_client(ctx, "write failed (session)");
                     rxlen = 0;
                     continue;
@@ -912,7 +1004,7 @@ static void *iq_writer_thread(void *arg) {
             bw_bytes0 = 0;
         }
 
-        if (have_frame) {
+        if (have_frame && !(ctx->quiet & TGIQ_QUIET_IQ)) {
             const struct iqp_frame_hdr *fh = (const struct iqp_frame_hdr *)local_slot->data;
             const uint16_t n_samp = fh->n;
             if (send_pkt(wfd, is_sock, TGIQ_PKT_IQ_FRAME, 0,
@@ -954,12 +1046,21 @@ static void *iq_writer_thread(void *arg) {
             };
         }
         pthread_mutex_unlock(&ctx->mu);
+        static uint64_t last_logrec_us;
+        if (do_stat && now - last_logrec_us >= 2000000u) {
+            last_logrec_us = now;
+            if (send_logrec_state(wfd, is_sock, 0, ctx->stop_flag) < 0) {
+                iq_drop_client(ctx, "write failed (logrec)");
+                rxlen = 0;
+                continue;
+            }
+        }
         if (do_stat && send_pkt(wfd, is_sock, TGIQ_PKT_STAT, 0, &st, sizeof st, ctx->stop_flag) < 0) {
             iq_drop_client(ctx, "write failed (stat)");
             rxlen = 0;
             continue;
         }
-        const size_t ln = iq_log_take(&ctx->log_pos, logbuf, 4096);
+        const size_t ln = (ctx->quiet & TGIQ_QUIET_LOG) ? 0 : iq_log_take(&ctx->log_pos, logbuf, 4096);
         if (ln && send_pkt(wfd, is_sock, TGIQ_PKT_LOG, 0, logbuf, (uint32_t)ln, ctx->stop_flag) < 0) {
             iq_drop_client(ctx, "write failed (log)");
             rxlen = 0;
@@ -967,7 +1068,17 @@ static void *iq_writer_thread(void *arg) {
         }
 
         /* log pull: one file packet per round, between IQ frames */
-        if (want_pull) {
+        if (want_pull && picture_live()) {
+            /* never compete with flying: refused while pictures come (PULL_DONE, flag TGIQ_PULL_F_REFUSED_LIVE, 0 files) */
+            if (ctx->pull) { iq_pull_free(ctx->pull); ctx->pull = NULL; }
+            const tgiq_pull_done_t rd = { 0, 0, 0 };
+            fprintf(stderr, "open_ofdm_iq: log pull refused: a live picture is on the screen\n");
+            if (send_pkt(wfd, is_sock, TGIQ_PKT_PULL_DONE, TGIQ_PULL_F_REFUSED_LIVE, &rd, sizeof rd, ctx->stop_flag) < 0) {
+                iq_drop_client(ctx, "write failed (log pull)");
+                rxlen = 0;
+                continue;
+            }
+        } else if (want_pull) {
             if (ctx->pull) iq_pull_free(ctx->pull); /* a new request restarts */
             ctx->pull = iq_pull_begin(want_pull & 0xffffu);
         }
@@ -1144,6 +1255,7 @@ int run_iq_capture(int freq_mhz, int band_sel, int gain_db, const char *hook_pat
     ctx.ls_udp       = -1;
     ctx.ls_stream    = -1;
     ctx.client_rfd   = -1;
+    ctx.quiet        = TGIQ_QUIET_DEFAULT;
     ctx.client_wfd   = -1;
     ctx.cur_freq_mhz = freq_mhz;
     ctx.cur_gain_db  = gain_db;

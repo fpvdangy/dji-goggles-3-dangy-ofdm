@@ -104,6 +104,7 @@
 #include "dsp_watch.h"
 #include "hold.h"
 #include "iq_capture.h"
+#include "log_rec.h"
 #include "../fw/hook/dsp_offload.h"
 
 static volatile int g_stop = 0;
@@ -1148,7 +1149,7 @@ static void finish_picture_rows(live_ctx_t *ctx, screen_buf_t *b, const ofdm_mod
     pthread_mutex_lock(&ctx->screen_mu);
     if (rows_ready > 0) screen_push_rows(b, rows_ready);
     else screen_push(b);
-    __atomic_fetch_add(&ctx->shown_frames, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&ctx->shown_frames, 1u, __ATOMIC_RELAXED); iq_capture_picture();
     __atomic_store_n(&ctx->last_frame_us, now_us(), __ATOMIC_RELEASE);
     __atomic_store_n(&g_pic_on_panel, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&ctx->screen_mu);
@@ -1707,7 +1708,7 @@ static void *pic_worker_fn(void *arg) {
                 screen_beam(&bm);
                 early.sync = beam_next(&bm, now_us());
             } else if (early.direct) {
-                __atomic_fetch_add(&w->lctx->shown_frames, 1u, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&w->lctx->shown_frames, 1u, __ATOMIC_RELAXED); iq_capture_picture();
                 __atomic_store_n(&w->lctx->last_frame_us, now_us(), __ATOMIC_RELEASE);
                 __atomic_store_n(&g_pic_on_panel, 1, __ATOMIC_RELAXED);
             }
@@ -1988,7 +1989,7 @@ static void on_live_frame(void *vctx, const uint8_t *cells, size_t n_cells, cons
             }
             const uint64_t t = now_us();
             const uint32_t tail = t > t_end ? (uint32_t)(t - t_end) : 0u;
-            __atomic_fetch_add(&w->lctx->shown_frames, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&w->lctx->shown_frames, 1u, __ATOMIC_RELAXED); iq_capture_picture();
             __atomic_store_n(&w->lctx->last_frame_us, t, __ATOMIC_RELEASE);
             __atomic_store_n(&g_pic_on_panel, 1, __ATOMIC_RELAXED);
             __atomic_store_n(&w->lctx->pic_us, t, __ATOMIC_RELEASE);
@@ -3033,11 +3034,13 @@ static int run_live(int freq_mhz, int band_sel, int rf_bw, int use_nco, int gain
         snprintf(logp, sizeof logp, "%s/%s", run_dir, TG_OPEN_OFDM_LOG_FILE);
         if (freopen(logp, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
-    if (g_iq_live) {           /* video + IQ: the log and the raw frames to a client, from here on */
-        iq_log_tee_start();
-        if (iq_tap_start(freq_mhz, gain_db, g_iq_port, &g_stop) == 0)
-            fprintf(stderr, "open_ofdm: video + IQ on: the decoded raw IQ also goes to a connected phone or PC\n");
-    }
+    /* The IQ stream server runs in every view, for log pulls, Record Logs and status; the raw frames go to a client
+     * only with iq_live (video + IQ). */
+    iq_log_tee_start();
+    if (iq_tap_start(freq_mhz, gain_db, g_iq_port, &g_stop) == 0)
+        fprintf(stderr, g_iq_live ? "open_ofdm: video + IQ on: the decoded raw IQ also goes to a connected phone or PC\n"
+                                  : "open_ofdm: IQ stream server on for logs and status (no samples: iq_live off)\n");
+    log_rec_boot();
     sd_log_tee();
     ofdm_log_session(stderr, time(NULL));
     test_read();
@@ -4515,6 +4518,11 @@ static int run_live_dsp(int freq_mhz, int band_sel, int use_nco, int gain_db, in
         snprintf(logp, sizeof logp, "%s/%s", run_dir, TG_OPEN_OFDM_LOG_FILE);
         if (freopen(logp, "a", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
+    /* the IQ stream server without samples (the DSP engines have no raw IQ): log pulls, Record Logs, status */
+    iq_log_tee_start();
+    if (iq_tap_start(freq_mhz, gain_db, g_iq_port, &g_stop) == 0)
+        fprintf(stderr, "open_ofdm: IQ stream server on for logs and status (DSP: no samples)\n");
+    log_rec_boot();
     sd_log_tee();
     ofdm_log_session(stderr, time(NULL));
 

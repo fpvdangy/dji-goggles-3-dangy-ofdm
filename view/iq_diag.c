@@ -12,6 +12,9 @@
 #define _GNU_SOURCE /* pipe2 */
 #endif
 #include "iq_capture.h"
+#include "log_rec.h"
+#include "cells_list.h"
+#include "dev_conf.h"   /* tg_contract.h: TG_PATH_DATA */
 
 #include <dirent.h>
 #include <errno.h>
@@ -21,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -258,7 +262,7 @@ static void *tele_thread(void *arg) {
     unsigned long long pb = 0, pt = 0;
     for (;;) {
         sleep(1);
-        const int on = __atomic_load_n(&g_clients, __ATOMIC_ACQUIRE) > 0;
+        const int on = __atomic_load_n(&g_clients, __ATOMIC_ACQUIRE) > 0 || log_rec_active(); /* also for Record Logs */
         if (!on) {
             if (was_on) {
                 if (kfd >= 0) close(kfd);
@@ -364,7 +368,18 @@ static void add_tree(iq_pull_t *p, const char *dir, const char *prefix, int dept
 }
 
 static uint32_t g_pull_flags;
+static int is_flight_dir(const char *n) {
+    if (strncmp(n, "flight", 6) || strlen(n) != 10) return 0;
+    for (int i = 6; i < 10; i++) if (n[i] < '0' || n[i] > '9') return 0;
+    return 1;
+}
+/* SD card log folder: logs only, never the recordings (cells, IQ, video) */
+static int skip_recording(const char *path) {
+    const char *dot = strrchr(path, '.');
+    return dot && (!strcasecmp(dot, ".cells") || !strcasecmp(dot, ".iqp") || !strcasecmp(dot, ".iq") || !strcasecmp(dot, ".mov") || !strcasecmp(dot, ".mp4"));
+}
 static int skip_session(const char *path) {
+    if (g_pull_flags & TGIQ_PULL_ALL) return 0;
     const int radio = (g_pull_flags & TGIQ_PULL_RADIO_BIN) != 0, flight = (g_pull_flags & TGIQ_PULL_FLIGHT) != 0;
     if (strstr(path, "/diag/") || strstr(path, "/S2Whole-")) return !radio;
     if (strstr(path, "/gls_flyctrl/") || strstr(path, "/flyctrl/")) return !flight;
@@ -396,25 +411,66 @@ iq_pull_t *iq_pull_begin(uint32_t flags) {
     add_item(p, "goggles/dmesg.txt", NULL, "dmesg");
     add_tree(p, TG_LOG_DIR, "tinkerglass", 0, NULL);
     add_item(p, "open_ofdm/open_ofdm.log", OO_RUN_DIR "/open_ofdm.log", NULL);
+    add_item(p, "open_ofdm/health.csv", TG_PATH_DATA "/open_ofdm/health.csv", NULL);        /* src/batlog.c */
+    if (access(TG_PATH_DATA "/open_ofdm/health.csv.1", R_OK) == 0)
+        add_item(p, "open_ofdm/health.csv.1", TG_PATH_DATA "/open_ofdm/health.csv.1", NULL);
+    {   /* Record Logs: the file being written now (all of them with TGIQ_PULL_ALL, below) */
+        static char cur[160];
+        if ((log_rec_state(NULL, cur, sizeof cur) & LOGREC_ON) && cur[0] && !(flags & TGIQ_PULL_ALL))
+            add_item(p, "open_ofdm/recorded_log_now.log", cur, NULL);
+    }
     const int sess = session_id();
-    for (int k = 0; k < ((flags & TGIQ_PULL_PREV) ? 2 : 1) && sess >= 0; k++) {
+    const int all = (flags & TGIQ_PULL_ALL) != 0;
+    if (all) {
+        /* every flight session kept, oldest first */
+        DIR *fd = opendir(BLACKBOX);
+        if (fd) {
+            char *fl[1024];
+            int nf = 0;
+            struct dirent *e;
+            while ((e = readdir(fd)) && nf < 1024) if (is_flight_dir(e->d_name)) fl[nf++] = strdup(e->d_name);
+            closedir(fd);
+            qsort(fl, (size_t)nf, sizeof fl[0], cmp_str);
+            for (int i = 0; i < nf; i++) {
+                char dir[64];
+                snprintf(dir, sizeof dir, BLACKBOX "/%s", fl[i]);
+                add_tree(p, dir, fl[i], 0, skip_session);
+                free(fl[i]);
+            }
+        }
+        add_tree(p, BLACKBOX "/info", "blackbox_info", 0, NULL);
+        add_tree(p, CELLS_FOLDER, "sdcard_OpenOFDM", 0, skip_recording);     /* its logs/ holds Record Logs files */
+        add_tree(p, TG_PATH_DATA "/open_ofdm/" LOGREC_DATA_DIR_NAME, "open_ofdm/recorded_logs", 0, NULL);
+    }
+    for (int k = 0; !all && k < ((flags & TGIQ_PULL_PREV) ? 2 : 1) && sess >= 0; k++) {
         char dir[64], name[32];
         snprintf(dir, sizeof dir, BLACKBOX "/flight%04d", sess - k);
         snprintf(name, sizeof name, "flight%04d", sess - k);
         add_tree(p, dir, name, 0, skip_session);
     }
-    add_tree(p, BLACKBOX "/system/crash_log", "system/crash_log", 0, skip_big);
+    add_tree(p, BLACKBOX "/system/crash_log", "system/crash_log", 0, all ? NULL : skip_big);
+    /* DJI's system log: their services' lines (battery, fan, temperatures, USB role) kept over power cycles;
+     * the newest file always, the rotated ones with TGIQ_PULL_ALL */
+    add_item(p, "system/system.log", BLACKBOX "/system/system.log", NULL);
     /* the newest watchdog reports */
     DIR *d = opendir(BLACKBOX "/system");
     if (d) {
         char *names[256];
         int nn = 0;
         struct dirent *e;
-        while ((e = readdir(d)) && nn < 256) if (!strncmp(e->d_name, "ew_wdg_anr_", 11)) names[nn++] = strdup(e->d_name);
+        while ((e = readdir(d)) && nn < 256) {
+            if (!strncmp(e->d_name, "ew_wdg_anr_", 11)) names[nn++] = strdup(e->d_name);
+            else if (all && !strncmp(e->d_name, "system.log", 10) && e->d_name[10]) {      /* system.log.1, ... */
+                char path[256], name[200];
+                snprintf(path, sizeof path, BLACKBOX "/system/%s", e->d_name);
+                snprintf(name, sizeof name, "system/%s", e->d_name);
+                add_item(p, name, path, NULL);
+            }
+        }
         closedir(d);
         qsort(names, (size_t)nn, sizeof names[0], cmp_str);
         for (int i = 0; i < nn; i++) {
-            if (i >= nn - 10) {
+            if (all || i >= nn - 10) {
                 char path[256], name[200];
                 snprintf(path, sizeof path, BLACKBOX "/system/%s", names[i]);
                 snprintf(name, sizeof name, "system/%s", names[i]);

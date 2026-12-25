@@ -24,6 +24,7 @@
 #include "aircraft.h"
 #include "record.h"
 #include "see_through.h"
+#include "batlog.h"
 
 TG_MOD("open_ofdm");
 
@@ -189,8 +190,10 @@ int tg_mod_init(const tg_host *h) {
 #endif
     }
     char data[200] = "";
-    if (h->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) > 0)
+    if (h->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) > 0) {
         snprintf(g_opened, sizeof g_opened, "%s/opened-at-boot", data);
+        ofdm_batlog_start(h, data, run);
+    }
     ofdm_clip_poll_start(h);
     ofdm_aircraft_start(h);
 
@@ -219,3 +222,7 @@ void tg_mod_changed(int what) {
     g_host->cfg_get(NULL, "rx", rx, sizeof rx);
     TG_LOG(g_host, TG_INFO, "config updated (engine %s, receiver %s, band=%s)", engine, rx, band);
 }
+
+/* The battery log (batlog.c) is built as part of this file, not listed in mod.json's build.preload.src: the
+ * manifest is at the goggles' 12 KB limit (limits.mod_manifest_max, tools/test/test_manifest_size.py). */
+#include "batlog.c"
