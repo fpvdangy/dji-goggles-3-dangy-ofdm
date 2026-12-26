@@ -28,7 +28,7 @@
 TG_MOD("open_ofdm");
 
 static const tg_host *g_host;
-static char g_lock[256], g_status[256], g_opened[256], g_log[256];
+static char g_lock[256], g_status[256], g_opened[256], g_log[256], g_restart[256];
 
 static int view_running(void) {
     if (!g_lock[0]) return 0;
@@ -149,6 +149,16 @@ static void open_at_power_on(int on, int live) {
     power_on_open();
 }
 
+/* The view stops by itself when the engine is changed in the menu (view.c engine_check) and leaves g_restart: it is set
+ * up only at its start, so the channel is opened again, with the new engine, as at power-on */
+static void engine_restart(int on) {
+    if (on || !g_restart[0] || access(g_restart, F_OK) != 0) return;
+    unlink(g_restart);
+    const int r = ofdm_open_last();
+    TG_LOG(g_host, r < 0 ? TG_WARN : TG_INFO, "engine changed: %s", r > 0 ? "opening the last channel again" :
+           r == 0 ? "not opened again, radio unavailable" : "the launch request cannot be written");
+}
+
 static void *worker(void *arg) {
     (void)arg;
     for (int i = 0; i < 160; i++) {
@@ -170,6 +180,7 @@ static void *worker(void *arg) {
         ofdm_record_step(on, sw, refresh);
         ofdm_see_through_step(on);
         open_at_power_on(on, live);
+        engine_restart(on);
         usleep(250 * 1000);
     }
     return NULL;
@@ -183,6 +194,8 @@ int tg_mod_init(const tg_host *h) {
         snprintf(g_lock, sizeof g_lock, "%s/view.lock", run);
         snprintf(g_status, sizeof g_status, "%s/status", run);
         snprintf(g_log, sizeof g_log, "%s/%s", run, TG_OPEN_OFDM_LOG_FILE);
+        snprintf(g_restart, sizeof g_restart, "%s/engine-restart", run);
+        unlink(g_restart);                  /* left by a view before the UI started again */
         ofdm_record_files(run);
 #if TG_CAPS_CAMVIEW                     /* the Goggles 3's only so far (contract.json caps.camview): elsewhere taps go on to DJI */
         ofdm_see_through_start(h, run);

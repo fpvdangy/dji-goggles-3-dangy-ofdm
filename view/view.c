@@ -782,7 +782,31 @@ static void look_set(const ofdm_settings_t *set) {
             v[LOOK_BRIGHTNESS], v[LOOK_CONTRAST], v[LOOK_SATURATION], v[LOOK_GAMMA], v[LOOK_WARMTH]);
 }
 
+/* The engine the view started with: it is set up once, at the start (radio chunks, PLL, firmware), so a change in the
+ * menu stops this view and leaves ENGINE_RESTART_FILE for the mod, which opens the channel again (entry.c engine_restart) */
+#define ENGINE_RESTART_FILE "engine-restart"
+static struct { int read, engine, race, bits16; } g_engine_was;
+
+static void engine_note(const ofdm_settings_t *set) {
+    g_engine_was.engine = set->engine; g_engine_was.race = set->race; g_engine_was.bits16 = set->bits16;
+    g_engine_was.read = 1;
+}
+
+static const char *run_path(char *out, size_t n, const char *name);
+
+static void engine_check(const ofdm_settings_t *set) {
+    if (!g_engine_was.read || !set->read || g_stop) return;
+    if (set->engine == g_engine_was.engine && set->race == g_engine_was.race && set->bits16 == g_engine_was.bits16) return;
+    char path[300];
+    const int fd = open(run_path(path, sizeof path, ENGINE_RESTART_FILE), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+    fprintf(stderr, "open_ofdm: the engine changed (engine %d race %d 16-bit %d, was %d %d %d): stopping, %s\n", set->engine, set->race,
+            set->bits16, g_engine_was.engine, g_engine_was.race, g_engine_was.bits16, fd >= 0 ? "the mod opens the channel again" : "cannot leave the mark");
+    g_stop = 1;
+}
+
 static void on_hud_settings(const ofdm_settings_t *set) {
+    engine_check(set);
     look_set(set);
     __atomic_store_n(&g_show_osd, set->osd, __ATOMIC_RELAXED);
     osd_skin_chars(set->osd_font);
@@ -5528,6 +5552,7 @@ int main(int argc, char **argv) {
     }
     ofdm_settings_t set;
     ofdm_settings_read(TG_PATH_CONFIG "/" OFDM_SETTINGS_FILE, &set);
+    if (set.read) engine_note(&set);
     iq_capture_net(set.iq_net);
     if (iq_capture) return run_iq_capture(freq_mhz, band_sel, gain_db, hook_path, &set, &g_stop);
     g_iq_live = set.iq_live && !g_iq_mode && !set.iq_rec;      /* the recorder needs the time for its card */
