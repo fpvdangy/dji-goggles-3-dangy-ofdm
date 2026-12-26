@@ -65,9 +65,20 @@ static inline uint32_t fo_q15(float cs, float sn)
 {
     return ((uint32_t)(int32_t)(cs * 32760.0f) & 0xffffu) | ((uint32_t)(int32_t)(sn * 32760.0f) << 16);
 }
+/* Deterministic OpenOFDM comb-pilot sign mask (LFSR 0x2b1u, matching s2_cp_comb_sign in s2_cp_mrc.h):
+ * 0xffffffffu when comb bin n has sign -1, 0u when +1. */
+static inline uint32_t fo_comb_neg(uint32_t n)
+{
+    static const uint32_t k_comb_neg[4] = { 0x8f7655e0u, 0x7217494du, 0xbdc95d85u, 0x0000cb9cu };
+    return 0u - ((k_comb_neg[n >> 5] >> (n & 31u)) & 1u);
+}
 
 struct s2_cp_follow {
     uint32_t on;                         /* s1, s2 hold a channel */
+    uint8_t  known_mode;                 /* 1: exact 0x2b1u comb-pilot signs confirmed */
+    uint8_t  known_hits;                 /* consecutive banks agreeing with 0x2b1u (>= 3 locks) */
+    uint8_t  known_bad;                  /* consecutive low-coh resets while known_mode == 1 (>= 3 unlocks) */
+    uint8_t  known_pad;
     float    coh;                        /* agreement with the continual pilots, 0..1 */
     float    turn;                       /* phase per carrier that the pilot reference left in: a plain delay */
     float    off_r, off_i;               /* what is left of it over 40 carriers */
@@ -87,6 +98,9 @@ static inline void s2_cp_follow_reset(struct s2_cp_follow *t)
 {
     t->on = 0u;
     t->coh = 0.0f;
+    t->known_mode = 0u;
+    t->known_hits = 0u;
+    t->known_bad = 0u;
 }
 
 static S2_DEMOD_NOINLINE void s2_cp_follow_tables(struct s2_cp_follow *t)
@@ -250,6 +264,11 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
         const float lim = 1.2601582f * t->off_r;                       /* tan(S2_FOLLOW_TURN_MAX) */
         if (t->coh < S2_FOLLOW_COH_MIN || t->off_r <= 0.0f || t->off_i > lim || t->off_i < -lim) {
             /* The search covers +-24 samples from no delay at all, or noise would walk away with it bank by bank */
+            if (t->known_mode && ++t->known_bad >= 3u) {
+                t->known_mode = 0u;
+                t->known_hits = 0u;
+                t->known_bad = 0u;
+            }
             t->on = 0u;
             t->turn = 0.0f;
             (void)s2_cp_follow_pilots(gpre, n_syms, good, c, g, 0.0f, q, poll_cb, poll_ctx);
@@ -271,21 +290,26 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
         t->on = 1u;
     }
 
-    /* 2. Coarse channel at the comb places (a comb pilot is sent 4/3 as strong) */
-    for (int n = 0; n < S2_FOLLOW_N; n++) {
-        if (poll_cb && (n & 31) == 0) poll_cb(poll_ctx);
-        const uint32_t *u = q[t->seg[n]], *v = u + 4, mix = t->mix[n];
-        uint32_t *p = t->p[n];
-        for (int a = 0; a < 4; a++) {
-            const uint32_t rr = (u[a] & 0xffffu) | (v[a] << 16), ii = (u[a] >> 16) | (v[a] & 0xffff0000u);
-            p[a] = fo_top((int32_t)((uint32_t)fo_smuad(rr, mix) << 2), (int32_t)((uint32_t)fo_smuad(ii, mix) << 2));
+    /* 2. Coarse channel at the comb places (a comb pilot is sent 4/3 as strong).
+     *    Not needed when already initialized and exact 0x2b1u comb signs are locked. */
+    if (fresh || !t->known_mode) {
+        for (int n = 0; n < S2_FOLLOW_N; n++) {
+            if (poll_cb && (n & 31) == 0) poll_cb(poll_ctx);
+            const uint32_t *u = q[t->seg[n]], *v = u + 4, mix = t->mix[n];
+            uint32_t *p = t->p[n];
+            for (int a = 0; a < 4; a++) {
+                const uint32_t rr = (u[a] & 0xffffu) | (v[a] << 16), ii = (u[a] >> 16) | (v[a] & 0xffff0000u);
+                p[a] = fo_top((int32_t)((uint32_t)fo_smuad(rr, mix) << 2), (int32_t)((uint32_t)fo_smuad(ii, mix) << 2));
+            }
+        }
+        if (fresh) {
+            for (int n = 0; n < S2_FOLLOW_N; n++) for (int a = 0; a < 4; a++) t->s1[n][a] = t->s2[n][a] = t->p[n][a];
         }
     }
-    if (fresh) {
-        for (int n = 0; n < S2_FOLLOW_N; n++) for (int a = 0; a < 4; a++) t->s1[n][a] = t->s2[n][a] = t->p[n][a];
-    }
 
-    /* 3. Comb pilots: sign from all antennas together, then correct the kept channel */
+    /* 3. Comb pilots: exact 0x2b1u sign once confirmed, otherwise blind vote from all antennas together */
+    const uint32_t known = t->known_mode;
+    uint32_t k_match = 0u, k_total = 0u;
     for (uint32_t f = 0u; f < n_syms; f++) {
         if (!good[f] || (!use_full[f] && ph[f] != pred_ph[f])) continue;
         if (poll_cb) poll_cb(poll_ctx);
@@ -303,19 +327,57 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
             if (poll_cb && n - first == 56u) poll_cb(poll_ctx);
             if (n == 55u || n == 56u) continue;                        /* nothing is sent around the centre */
             uint32_t *s1 = t->s1[n], *s2 = t->s2[n], e[4];
-            const uint32_t *pc = t->p[n];
-            int64_t d = 0;
-            for (uint32_t a = 0u; a < 4u; a++) {
-                e[a] = fo_turn(y[a * (S2_DEM_GPRE_ANT_OFF / 4u)], p);
-                d = fo_smlald(e[a], fo_half(pc[a], fo_half(pc[a], s1[a])), d);
+            uint32_t neg;
+            if (known) {
+                for (uint32_t a = 0u; a < 4u; a++) e[a] = fo_turn(y[a * (S2_DEM_GPRE_ANT_OFF / 4u)], p);
+                neg = fo_comb_neg(n);
+                if (((n >> 2) & 1u) == 0u) {
+                    const uint32_t *u = q[t->seg[n]];
+                    int32_t v = 0;
+                    for (uint32_t a = 0u; a < 4u; a++) v += fo_smuad(fo_sub(e[a] ^ neg, neg), fo_half(u[a], u[4u + a])) >> 2;
+                    k_total++;
+                    if (v >= 0) k_match++;
+                }
+            } else {
+                const uint32_t *pc = t->p[n];
+                int64_t d = 0;
+                for (uint32_t a = 0u; a < 4u; a++) {
+                    e[a] = fo_turn(y[a * (S2_DEM_GPRE_ANT_OFF / 4u)], p);
+                    d = fo_smlald(e[a], fo_half(pc[a], fo_half(pc[a], s1[a])), d);
+                }
+                neg = (uint32_t)((int32_t)(d >> 32) >> 31);
+                k_total++;
+                if (neg == fo_comb_neg(n)) k_match++;
             }
             /* the continual pilots at 0, 101, 106 and 111 are as strong as the comb pilots (measured in real.bin) */
             for (uint32_t a = 0u; a < 4u; a++) {
-                const uint32_t x = (d < 0) ? fo_sub(0u, e[a]) : e[a];
+                const uint32_t x = fo_sub(e[a] ^ neg, neg);
                 const uint32_t u = fo_half(s1[a], fo_half(s1[a], x));
                 s1[a] = u;
                 s2[a] = fo_half(s2[a], fo_half(s2[a], u));
             }
+        }
+    }
+    if (known) {
+        if (k_total >= 32u && t->coh >= 0.5f) {
+            if (k_match * 20u < k_total * 13u) {
+                if (++t->known_bad >= 4u) {
+                    t->known_mode = 0u;
+                    t->known_hits = 0u;
+                    t->known_bad = 0u;
+                }
+            } else if (t->known_bad > 0u) {
+                t->known_bad--;
+            }
+        }
+    } else if (k_total >= 80u && t->coh >= 0.7f) {
+        if (k_match * 10u >= k_total * 8u) {
+            if (++t->known_hits >= 3u) {
+                t->known_mode = 1u;
+                t->known_bad = 0u;
+            }
+        } else {
+            t->known_hits = 0u;
         }
     }
 }
