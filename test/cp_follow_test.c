@@ -45,6 +45,7 @@ static int poll_count(void *c) { (void)c; calls++; return 0; }
 
 /* Two paths per antenna; the second one fd Hz off the first, and every antenna with a phase rate of its own */
 static float delay = 0.0f, fd = 0.0f, noise = 0.0f, off_g = 0.0f;
+static int use_known_signs = 0;
 static float amp[4] = { 1.0f, 0.8f, 0.5f, 0.9f };
 static cf chan(int a, int k, int sym)
 {
@@ -77,7 +78,9 @@ static void bank(int b, uint32_t mask)
                 else {
                     const int m = uf[f] ? i - 35 : ph[f] + 4 * (i - 35);
                     k = -444 + 8 * m;
-                    s = (((unsigned)(m * 7919 + sym * 104729) >> 3) & 1u) ? 1.3333333f : -1.3333333f;
+                    s = use_known_signs
+                        ? (fo_comb_neg((uint32_t)m) ? -1.3333333f : 1.3333333f)
+                        : ((((unsigned)(m * 7919 + sym * 104729) >> 3) & 1u) ? 1.3333333f : -1.3333333f);
                     if (m > 111 || m == 55 || m == 56) s = 0.0f;
                     for (int p = 0; p < 24; p++) if (k_s2_ofdm_pilots[p] == k) s = 1.3333333f * k_s2_ofdm_pilot_signs[p]; /* as strong as a comb pilot (real.bin) */
                 }
@@ -224,6 +227,56 @@ int main(void)
     for (int i = 0; i < 20; i++) FOLLOW_BANK(gpre, 4, u0, u0, u0, g1, z0, z0, 0, 0);
     s2_cp_follow_weights(&t, &e, 0.0f, 0u, z0, w, 0, 0);
     assert(calls > 0);
+    assert(t.known_mode == 0u);  /* random comb signs must never false-lock 0x2b1u known_mode */
+
+    /* Known 0x2b1u comb-pilot signs (real HDZero VTX): auto-locks within 5 banks, improves low-SNR tracking,
+     * and unlocks cleanly if the transmitter switches back to non-0x2b1u signs without a reset. */
+    use_known_signs = 1;
+    delay = 4.0f;
+    fd = 20.0f;
+    noise = 0.002f;
+    begin();
+    for (int b = 0; b < 8; b++) bank(b, 15u);
+    assert(t.known_mode == 1u);
+    /* Edge-of-range noise (where blind sign voting starts flipping signs): compare known_mode vs blind */
+    any_phase = 1;
+    noise = 0.065f;
+    float sum_k = 0.0f, sum_b = 0.0f;
+    int nk = 0, nb = 0;
+    for (int b = 8; b < 260; b++) {
+        bank(b, 15u);
+        if (b > 60 && b % 3 == 0) { sum_k += powf(10.0f, 0.1f * check(b + 3 - NEARER, -1, 0u)); nk++; }
+    }
+    const float db_k = 10.0f * log10f(sum_k / (float)nk);
+    /* Same edge-of-range run with blind random signs */
+    use_known_signs = 0;
+    begin();
+    noise = 0.002f;
+    for (int b = 0; b < 8; b++) bank(b, 15u);
+    assert(t.known_mode == 0u);
+    noise = 0.065f;
+    for (int b = 8; b < 260; b++) {
+        bank(b, 15u);
+        if (b > 60 && b % 3 == 0) { sum_b += powf(10.0f, 0.1f * check(b + 3 - NEARER, -1, 0u)); nb++; }
+    }
+    const float db_b = 10.0f * log10f(sum_b / (float)nb);
+    printf("0x2b1u edge-of-range noise: known %.1f dB vs blind %.1f dB\n", db_k, db_b);
+    fflush(stdout);
+    assert(db_k < db_b - 0.5f);
+    any_phase = 0;
+
+    /* Mid-stream switch from 0x2b1u to non-0x2b1u without reset: must unlock and recover */
+    use_known_signs = 1;
+    noise = 0.0f;
+    fd = 0.0f;
+    begin();
+    for (int b = 0; b < 10; b++) bank(b, 15u);
+    assert(t.known_mode == 1u);
+    use_known_signs = 0;
+    for (int b = 10; b < 40; b++) bank(b, 15u);
+    assert(t.known_mode == 0u);
+    assert(t.coh > 0.9f && check(40, -1, 0u) < -20.0f);
+
     puts("cp_follow_test: ok");
     return 0;
 }

@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 #include "s2_ofdm_demod.h"
+#include "s2_cp_irc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -220,6 +221,7 @@ struct s2_cp_mrc_engine {
     float    last_w_ratio;
     float    g_baked;
     uint32_t used_mask;
+    struct s2_cp_irc irc;
 };
 
 /* Precomputed 8-tap Wiener comb interpolation table (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
@@ -346,12 +348,14 @@ static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
         e->win_ph[s]   = 0u;
         e->win_good[s] = 0u;
     }
+    s2_cp_irc_reset(&e->irc);
 }
 
 static inline void s2_cp_mrc_engine_flush_ring(struct s2_cp_mrc_engine *e)
 {
     e->min_sym = e->sym_in;
     for (uint32_t s = 0u; s < S2_DEMOD_AVG; s++) e->win_good[s] = 0u;
+    s2_cp_irc_reset(&e->irc);
 }
 
 /* Rotate stored linear comb pilots by exp(+j * omega * k) on +-2 sample CP-centering slip */
@@ -421,6 +425,8 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank_g(struct s2_cp_mrc_en
     const uint32_t sym_stride = s2_dem_gpre_sym_stride(ants);
     float cs_t[28], sn_t[28];
     float pcr_t[24], pci_t[24];
+    float irc_zr[4][24][4], irc_zi[4][24][4];
+    uint8_t irc_good[4] = { 0u, 0u, 0u, 0u };
 
     for (uint32_t f = 0u; f < n_syms; f++) {
         uint32_t si = sym_idx[f];
@@ -429,13 +435,10 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank_g(struct s2_cp_mrc_en
         const float dg = wph - g_in[f];
         const int is_good = (good_in == (const uint8_t *)0 || good_in[f] != 0u) ? 1 : 0;
 
-        if (!is_good && e->weights_valid) {
+        const int skip_ring = (!is_good && e->weights_valid) ? 1 : 0;
+        if (skip_ring) {
             e->win_good[slot] = 0u;
-            e->sym_in = si + 1u;
-            continue;
-        }
-
-        if (use_full[f] || ph[f] == pred_ph[f]) {
+        } else if (use_full[f] || ph[f] == pred_ph[f]) {
             e->win_ph[slot]   = ph[f];
             e->win_good[slot] = (uint8_t)is_good;
             int k0 = -444 + (int)ph[f] * 8;
@@ -476,8 +479,11 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank_g(struct s2_cp_mrc_en
             }
         }
 
-        /* Ingest time-aligned continual pilots on even symbols (4 exact snapshots per 8-sym window!) */
-        if ((slot & 1u) == 0u) {
+        /* Ingest time-aligned continual pilots on even symbols (and all symbols on 4-ant for IRC,
+         * even when post-MRC good==0 so heavy jamming never starves the spatial covariance estimator). */
+        const int store_pil = (!skip_ring && ((slot & 1u) == 0u)) ? 1 : 0;
+        const int store_irc = (ants == 4u && f < 4u) ? 1 : 0;
+        if (store_pil || store_irc) {
             float u4c, u4s, rc[8], rs[8];
             s2_sincosf_fast(4.0f * dg, &u4s, &u4c);
             const float u8c = u4c * u4c - u4s * u4s, u8s = 2.0f * u4c * u4s;
@@ -509,13 +515,25 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank_g(struct s2_cp_mrc_en
                 float *pi = e->pil_im[a][slot];
                 for (int i = 0; i < 24; i++) {
                     float r = (float)ga[2 * i], im = (float)ga[2 * i + 1];
-                    pr[i] = r * pcr_t[i] - im * pci_t[i];
-                    pi[i] = r * pci_t[i] + im * pcr_t[i];
+                    float zr = r * pcr_t[i] - im * pci_t[i];
+                    float zi = r * pci_t[i] + im * pcr_t[i];
+                    if (store_pil) {
+                        pr[i] = zr;
+                        pi[i] = zi;
+                    }
+                    if (store_irc) {
+                        irc_zr[f][i][a] = zr;
+                        irc_zi[f][i][a] = zi;
+                    }
                 }
             }
+            if (store_irc) irc_good[f] = 1u;
         }
 
         e->sym_in = si + 1u;
+    }
+    if (ants == 4u) {
+        s2_cp_irc_ingest_pilots(&e->irc, n_syms, irc_good, irc_zr, irc_zi);
     }
 }
 
@@ -1076,57 +1094,12 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         if (poll_cb && poll_cb(poll_ctx)) return;
     }
 
-    /* 5. Compute mean combined channel power & SNR-adaptive MMSE regularization (clamped to [1e-3, 0.0225] * mean_q)
-     * so deep shared notches never amplify noise or crush Q15 dynamic range, while clean signals stay exact. */
-    float sum_q_all = 0.0f;
-    uint32_t cnt_q_all = 0u;
-    for (int j = 0; j < S2_DEMOD_NB; j += 4) {
-        if (j >= 436 && j <= 447) continue;
-        float q_s = 0.0f;
-        for (uint32_t a = 0u; a < ants; a++) q_s += e->a2[a][j] * e->wn[a];
-        sum_q_all += q_s;
-        cnt_q_all++;
-    }
-    const float mean_q = (cnt_q_all > 0u) ? (sum_q_all / (float)cnt_q_all) : 1.0f;
-    const float reg_lo = 0.001f * mean_q;
-    const float reg_hi = 0.060f * mean_q;
-    float reg = 0.89f * nmax; /* 0.5 * (4/3)^2 * nmax: matches fpvdangy v4 0.5 * noise_pw */
-    if (reg < reg_lo) reg = reg_lo;
-    if (reg > reg_hi) reg = reg_hi;
-    const float inv_mean_q = 1.0f / (mean_q + 1e-30f);
-
-    /* Combine per-subcarrier MMSE-regularized MRC weights + bake slope exp(+j*(wph*(k+1) - g_cur*k)).
-     * Datalink carriers (K=-11..-9 -> j=433..435) use true per-carrier H with matched-filter SNR
-     * weighting (|H|^2 / mean_q) so faded/notched OSD symbols attenuate cleanly into Viterbi! */
-    float inv_q[S2_DEMOD_NB];
-    if (ants == 4u) {
-        const float w0 = e->wn[0], w1 = e->wn[1], w2 = e->wn[2], w3 = e->wn[3];
-        const float *a0 = e->a2[0], *a1 = e->a2[1], *a2p = e->a2[2], *a3 = e->a2[3];
-        for (int j = 0; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
-            float q_sum = a0[j] * w0 + a1[j] * w1 + a2p[j] * w2 + a3[j] * w3 + reg;
-            inv_q[j] = 1.0f / q_sum;
-        }
-    } else if (ants == 2u) {
-        const float w0 = e->wn[0], w1 = e->wn[1];
-        const float *a0 = e->a2[0], *a1 = e->a2[1];
-        for (int j = 0; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
-            float q_sum = a0[j] * w0 + a1[j] * w1 + reg;
-            inv_q[j] = 1.0f / q_sum;
-        }
-    } else {
-        const float w0 = e->wn[0];
-        const float *a0 = e->a2[0];
-        for (int j = 0; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
-            inv_q[j] = 1.0f / (a0[j] * w0 + reg);
-        }
-    }
-    for (int j = 433; j <= 435; j++) {
-        inv_q[j] = s2_fminf(inv_mean_q, 4.0f * inv_q[j]);
-    }
-    if (poll_cb && poll_cb(poll_ctx)) return;
+    /* 5. Compute mean combined channel power & SNR-adaptive MMSE regularization (clamped to [1e-3, 0.06] * mean_q)
+     * so deep shared notches never amplify noise or crush Q15 dynamic range, while clean signals stay exact.
+     * On 4-antenna streams, shrinkage-gated sub-band MMSE-IRC replaces diagonal MRC automatically when
+     * spatially coherent interference is present (beta=0 -> sub-band diagonal MRC in clean AWGN). */
+    if (ants == 4u) s2_cp_irc_prepare(&e->irc, active_mask, noise_in);
+    const int use_irc_4 = (ants == 4u && e->irc.active_irc) ? 1 : 0;
 
     float sn0, cs0, dsn, dcs;
     s2_sincosf_fast(wph * (-443.0f) - g_cur * (-444.0f), &sn0, &cs0);
@@ -1135,54 +1108,171 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
     float m_bin[S2_DEMOD_NB];
     for (int j = 0; j < S2_DEMOD_NB; j++) m_bin[j] = 0.0f;
 
-    for (uint32_t a = 0u; a < ants; a++) {
-        const float wh0 = e->wn[a] * e->agree[a][0];
-        const float wh1 = e->wn[a] * e->agree[a][1];
-        const float *gr = e->g_re[a], *gi = e->g_im[a];
-        float *cr_a = e->c_re[a], *ci_a = e->c_im[a];
+    if (use_irc_4) {
+        float top_wn = 1e-30f;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            if (e->wn[a] > top_wn) top_wn = e->wn[a];
+        }
+        float sum_q_all = 0.0f;
+        uint32_t cnt_q_all = 0u;
+        for (int j = 0; j < S2_DEMOD_NB; j += 4) {
+            if (j >= 436 && j <= 447) continue;
+            const int half = (j < 444) ? 0 : 1;
+            const struct s2_irc_h4 *pb = &e->irc.p[s2_irc_carrier_band(j)];
+            float hr[4], hi[4], ur[4], ui[4];
+            for (int a = 0; a < 4; a++) {
+                const float ag = e->agree[a][half];
+                hr[a] =  e->g_re[a][j] * ag;
+                hi[a] = -e->g_im[a][j] * ag;
+            }
+            float q_s = s2_cp_irc_apply(pb, hr, hi, ur, ui);
+            if (q_s > 0.0f) sum_q_all += q_s;
+            cnt_q_all++;
+        }
+        const float mean_q = (cnt_q_all > 0u) ? (sum_q_all / (float)cnt_q_all) : 1.0f;
+        const float reg_lo = 0.001f * mean_q;
+        const float reg_hi = 0.060f * mean_q;
+        float reg = 0.89f * (nmax / top_wn);
+        if (reg < reg_lo) reg = reg_lo;
+        if (reg > reg_hi) reg = reg_hi;
+        const float inv_mean_q = 1.0f / (mean_q + 1e-30f);
+
         float cs = cs0, sn = sn0;
-        for (int j = 0; j < 444; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
-            float fa = wh0 * inv_q[j];
-            float ra = gr[j] * fa;
-            float ia = gi[j] * fa;
-            float cr = ra * cs - ia * sn;
-            float ci = ra * sn + ia * cs;
-            cr_a[j] = cr;
-            ci_a[j] = ci;
-            if (j < 436) {
-                float acr = s2_fabsf(cr), aci = s2_fabsf(ci);
-                float am  = s2_fmaxf(acr, aci);
-                if (am > max_mag) max_mag = am;
-                float l1 = acr + aci;
-                if (l1 > m_bin[j]) m_bin[j] = l1;
+        for (int j = 0; j < S2_DEMOD_NB; j++) {
+            if (((j & 127) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
+            const int half = (j < 444) ? 0 : 1;
+            const struct s2_irc_h4 *pb = &e->irc.p[s2_irc_carrier_band(j)];
+            float hr[4], hi[4], ur[4], ui[4];
+            for (int a = 0; a < 4; a++) {
+                const float ag = e->agree[a][half];
+                hr[a] =  e->g_re[a][j] * ag;
+                hi[a] = -e->g_im[a][j] * ag;
+            }
+            float q_sum = s2_cp_irc_apply(pb, hr, hi, ur, ui);
+            if (q_sum < 0.0f) q_sum = 0.0f;
+            float inv_q = 1.0f / (q_sum + reg);
+            if (j >= 433 && j <= 435) inv_q = s2_fminf(inv_mean_q, 4.0f * inv_q);
+            const int track_mag = (j < 436 || j > 447) ? 1 : 0;
+            for (int a = 0; a < 4; a++) {
+                float ra =  ur[a] * inv_q;
+                float ia = -ui[a] * inv_q;
+                float cr = ra * cs - ia * sn;
+                float ci = ra * sn + ia * cs;
+                e->c_re[a][j] = cr;
+                e->c_im[a][j] = ci;
+                if (track_mag) {
+                    float acr = s2_fabsf(cr), aci = s2_fabsf(ci);
+                    float am  = s2_fmaxf(acr, aci);
+                    if (am > max_mag) max_mag = am;
+                    float l1 = acr + aci;
+                    if (l1 > m_bin[j]) m_bin[j] = l1;
+                }
             }
             float ncs = cs * dcs - sn * dsn;
             sn = cs * dsn + sn * dcs;
             cs = ncs;
         }
         if (poll_cb && poll_cb(poll_ctx)) return;
-        for (int j = 444; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && poll_cb && poll_cb(poll_ctx)) return;
-            float fa = wh1 * inv_q[j];
-            float ra = gr[j] * fa;
-            float ia = gi[j] * fa;
-            float cr = ra * cs - ia * sn;
-            float ci = ra * sn + ia * cs;
-            cr_a[j] = cr;
-            ci_a[j] = ci;
-            if (j > 447) {
-                float acr = s2_fabsf(cr), aci = s2_fabsf(ci);
-                float am  = s2_fmaxf(acr, aci);
-                if (am > max_mag) max_mag = am;
-                float l1 = acr + aci;
-                if (l1 > m_bin[j]) m_bin[j] = l1;
+    } else {
+        float sum_q_all = 0.0f;
+        uint32_t cnt_q_all = 0u;
+        float top_wn = 1e-30f;
+        if (ants == 4u) {
+            for (uint32_t a = 0u; a < 4u; a++) {
+                if (e->wn[a] > top_wn) top_wn = e->wn[a];
             }
-            float ncs = cs * dcs - sn * dsn;
-            sn = cs * dsn + sn * dcs;
-            cs = ncs;
+            for (int j = 0; j < S2_DEMOD_NB; j += 4) {
+                if (j >= 436 && j <= 447) continue;
+                const float *pd = e->irc.p[s2_irc_carrier_band(j)].d;
+                float q_s = e->a2[0][j] * pd[0] + e->a2[1][j] * pd[1]
+                          + e->a2[2][j] * pd[2] + e->a2[3][j] * pd[3];
+                sum_q_all += q_s;
+                cnt_q_all++;
+            }
+        } else {
+            for (int j = 0; j < S2_DEMOD_NB; j += 4) {
+                if (j >= 436 && j <= 447) continue;
+                float q_s = 0.0f;
+                for (uint32_t a = 0u; a < ants; a++) q_s += e->a2[a][j] * e->wn[a];
+                sum_q_all += q_s;
+                cnt_q_all++;
+            }
+        }
+        const float mean_q = (cnt_q_all > 0u) ? (sum_q_all / (float)cnt_q_all) : 1.0f;
+        const float reg_lo = 0.001f * mean_q;
+        const float reg_hi = 0.060f * mean_q;
+        float reg = (ants == 4u) ? (0.89f * (nmax / top_wn)) : (0.89f * nmax);
+        if (reg < reg_lo) reg = reg_lo;
+        if (reg > reg_hi) reg = reg_hi;
+        const float inv_mean_q = 1.0f / (mean_q + 1e-30f);
+
+        /* Combine per-subcarrier MMSE-regularized MRC weights + bake slope exp(+j*(wph*(k+1) - g_cur*k)).
+         * Datalink carriers (K=-11..-9 -> j=433..435) use true per-carrier H with matched-filter SNR
+         * weighting (|H|^2 / mean_q) so faded/notched OSD symbols attenuate cleanly into Viterbi! */
+        static const uint16_t k_jb[5] = { 0u, 212u, 444u, 684u, (uint16_t)S2_DEMOD_NB };
+        float inv_q[S2_DEMOD_NB];
+        if (ants == 4u) {
+            const float *a0 = e->a2[0], *a1 = e->a2[1], *a2p = e->a2[2], *a3 = e->a2[3];
+            for (int b = 0; b < 4; b++) {
+                if (b > 0 && poll_cb && poll_cb(poll_ctx)) return;
+                const float w0 = e->irc.p[b].d[0], w1 = e->irc.p[b].d[1];
+                const float w2 = e->irc.p[b].d[2], w3 = e->irc.p[b].d[3];
+                const int j0 = (int)k_jb[b], j1 = (int)k_jb[b + 1];
+                for (int j = j0; j < j1; j++) {
+                    inv_q[j] = 1.0f / (a0[j] * w0 + a1[j] * w1 + a2p[j] * w2 + a3[j] * w3 + reg);
+                }
+            }
+        } else if (ants == 2u) {
+            const float w0 = e->wn[0], w1 = e->wn[1];
+            const float *a0 = e->a2[0], *a1 = e->a2[1];
+            for (int j = 0; j < S2_DEMOD_NB; j++) {
+                if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
+                inv_q[j] = 1.0f / (a0[j] * w0 + a1[j] * w1 + reg);
+            }
+        } else {
+            const float w0 = e->wn[0];
+            const float *a0 = e->a2[0];
+            for (int j = 0; j < S2_DEMOD_NB; j++) {
+                if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
+                inv_q[j] = 1.0f / (a0[j] * w0 + reg);
+            }
+        }
+        for (int j = 433; j <= 435; j++) {
+            inv_q[j] = s2_fminf(inv_mean_q, 4.0f * inv_q[j]);
         }
         if (poll_cb && poll_cb(poll_ctx)) return;
+
+        for (uint32_t a = 0u; a < ants; a++) {
+            const float wa_legacy = e->wn[a];
+            const float *gr = e->g_re[a], *gi = e->g_im[a];
+            float *cr_a = e->c_re[a], *ci_a = e->c_im[a];
+            float cs = cs0, sn = sn0;
+            for (int b = 0; b < 4; b++) {
+                if (b > 0 && poll_cb && poll_cb(poll_ctx)) return;
+                const float wh = ((ants == 4u) ? e->irc.p[b].d[a] : wa_legacy) * e->agree[a][b >> 1];
+                const int j0 = (int)k_jb[b], j1 = (int)k_jb[b + 1];
+                for (int j = j0; j < j1; j++) {
+                    float fa = wh * inv_q[j];
+                    float ra = gr[j] * fa;
+                    float ia = gi[j] * fa;
+                    float cr = ra * cs - ia * sn;
+                    float ci = ra * sn + ia * cs;
+                    cr_a[j] = cr;
+                    ci_a[j] = ci;
+                    if (j < 436 || j > 447) {
+                        float acr = s2_fabsf(cr), aci = s2_fabsf(ci);
+                        float am  = s2_fmaxf(acr, aci);
+                        if (am > max_mag) max_mag = am;
+                        float l1 = acr + aci;
+                        if (l1 > m_bin[j]) m_bin[j] = l1;
+                    }
+                    float ncs = cs * dcs - sn * dsn;
+                    sn = cs * dsn + sn * dcs;
+                    cs = ncs;
+                }
+            }
+            if (poll_cb && poll_cb(poll_ctx)) return;
+        }
     }
 
     float sum_mag = 0.0f;

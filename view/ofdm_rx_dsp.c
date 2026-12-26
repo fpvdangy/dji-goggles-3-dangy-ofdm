@@ -874,6 +874,25 @@ void ofdm_dsp_push(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t fl
     ofdm_dsp_push_doubts(fe, sym_idx, ph, flags, inner_q15, evm_q15, band_pwr, dl_iq, nib, NULL, on_frame, ctx);
 }
 
+/* Continuous inverse-EVM soft-decision weighting + impulse clamping for Viterbi OSD:
+ * evm_q15 / 32768 is linear error variance (noise/signal power), so floor / (err + floor)
+ * preserves matched-filter LLR scaling across fades while staying uniform on clean symbols. */
+static inline void dsp_push_dl_weighted(ofdm_datalink_t *dl, const int16_t dl_iq[6], int good, uint16_t evm_q15) {
+    const float e_var = (!good && evm_q15 == 0u) ? 2.0f : ((float)evm_q15 * (1.0f / 32768.0f));
+    const float w_evm = (0.04f / (e_var + 0.04f)) * (good ? 1.0f : 0.25f);
+    const float lim   = 3.0f;
+    ofdm_cf_t dlc[3];
+    for (int i = 0; i < 3; i++) {
+        float re = (float)dl_iq[2 * i]     * (1.0f / 4096.0f);
+        float im = (float)dl_iq[2 * i + 1] * (1.0f / 4096.0f);
+        if (re >  lim) re =  lim; else if (re < -lim) re = -lim;
+        if (im >  lim) im =  lim; else if (im < -lim) im = -lim;
+        dlc[i].re = re * w_evm;
+        dlc[i].im = im * w_evm;
+    }
+    ofdm_datalink_push(dl, dlc);
+}
+
 void ofdm_dsp_push_doubts(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uint8_t flags,
                           uint16_t inner_q15, uint16_t evm_q15, float band_pwr,
                           const int16_t dl_iq[6], const uint8_t nib[448], const uint8_t doubt[S2_DOUBT_BYTES],
@@ -975,16 +994,7 @@ void ofdm_dsp_push_doubts(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph, uin
                       ? ((float)in_cnt / (float)g_lay.n_all_data)
                       : ((float)inner_q15 / 32768.0f);
 
-    if (dl_iq) {
-        ofdm_cf_t dlc[3];
-        for (int i = 0; i < 3; i++) {
-            /* a symbol that is not good weighs less in the OSD's decoder */
-            const float w = (good || !N3_SNOW) ? (1.0f / 4096.0f) : (0.25f / 4096.0f);
-            dlc[i].re = (float)dl_iq[2 * i]     * w;
-            dlc[i].im = (float)dl_iq[2 * i + 1] * w;
-        }
-        ofdm_datalink_push(&fe->dl, dlc);
-    }
+    if (dl_iq) dsp_push_dl_weighted(&fe->dl, dl_iq, good, evm_q15);
 
     sk_came(&fe->kinds, s, band_pwr);
     /* upstream's AP of 67d9f44 and ours of e607670 (fw/ant4/) say how many points lie on the axes (as the E3T frontend uses it);

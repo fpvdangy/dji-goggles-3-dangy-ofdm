@@ -60,14 +60,26 @@ static inline uint32_t fo_turn(uint32_t y, uint32_t p)
 {
     return fo_top((int32_t)((uint32_t)fo_smusd(y, p) << 1), (int32_t)((uint32_t)fo_smuadx(y, p) << 1));
 }
-/* Phasor exp(j*a), just under one */
+/* Phasor exp(j*a), clamped to Q15 so tiny minimax magnitude drift never wraps int16_t */
 static inline uint32_t fo_q15(float cs, float sn)
 {
-    return ((uint32_t)(int32_t)(cs * 32760.0f) & 0xffffu) | ((uint32_t)(int32_t)(sn * 32760.0f) << 16);
+    return ((uint32_t)(uint16_t)s2_clamp_i16((int32_t)(cs * 32760.0f)))
+         | ((uint32_t)(uint16_t)s2_clamp_i16((int32_t)(sn * 32760.0f)) << 16);
+}
+/* Deterministic OpenOFDM comb-pilot sign mask (LFSR 0x2b1u, matching s2_cp_comb_sign in s2_cp_mrc.h):
+ * 0xffffffffu when comb bin n has sign -1, 0u when +1. */
+static inline uint32_t fo_comb_neg(uint32_t n)
+{
+    static const uint32_t k_comb_neg[4] = { 0x8f7655e0u, 0x7217494du, 0xbdc95d85u, 0x0000cb9cu };
+    return 0u - ((k_comb_neg[n >> 5] >> (n & 31u)) & 1u);
 }
 
 struct s2_cp_follow {
     uint32_t on;                         /* s1, s2 hold a channel */
+    uint8_t  known_mode;                 /* 1: exact 0x2b1u comb-pilot signs confirmed */
+    uint8_t  known_hits;                 /* consecutive banks agreeing with 0x2b1u (>= 3 locks) */
+    uint8_t  known_bad;                  /* consecutive low-coh resets while known_mode == 1 (>= 3 unlocks) */
+    uint8_t  known_pad;
     float    coh;                        /* agreement with the continual pilots, 0..1 */
     float    turn;                       /* phase per carrier that the pilot reference left in: a plain delay */
     float    off_r, off_i;               /* what is left of it over 40 carriers */
@@ -81,12 +93,17 @@ struct s2_cp_follow {
     uint8_t  seg[S2_FOLLOW_N];           /* the one below */
     uint8_t  near[24][2];                /* comb places next to a continual pilot */
     uint32_t tbl;
+    struct s2_cp_irc irc;
 };
 
 static inline void s2_cp_follow_reset(struct s2_cp_follow *t)
 {
     t->on = 0u;
     t->coh = 0.0f;
+    t->known_mode = 0u;
+    t->known_hits = 0u;
+    t->known_bad = 0u;
+    s2_cp_irc_reset(&t->irc);
 }
 
 static S2_DEMOD_NOINLINE void s2_cp_follow_tables(struct s2_cp_follow *t)
@@ -152,12 +169,15 @@ static inline void s2_cp_follow_shift(struct s2_cp_follow *t, int32_t delta)
 /* Continual pilots of a bank, summed and halved often enough to stay in 16 bits; returns the symbols used */
 static S2_DEMOD_NOINLINE uint32_t s2_cp_follow_pilots(const uint8_t *gpre, uint32_t n_syms, const uint8_t good[4],
                                                       const float c[4], const float g[4], float turn, uint32_t q[24][4],
+                                                      struct s2_cp_irc *irc,
                                                       s2_cp_mrc_poll_fn poll_cb, void *poll_ctx)
 {
     static const uint8_t k_step[23] = { 11, 10, 12, 8, 10, 4, 6, 8, 8, 10, 10, 28, 12, 6, 8, 6, 8, 12, 4, 8, 13, 10, 10 };
     const float wph = -0.04908738521234052f;
+    const float k_inv = 1.0f / (32760.0f * 32768.0f);
     const uint32_t stride = s2_dem_gpre_sym_stride(4u);
     int32_t re[24][4], im[24][4];
+    float zr[4][24][4], zi[4][24][4];
     uint32_t cnt = 0u;
     for (int i = 0; i < 24; i++) for (int a = 0; a < 4; a++) re[i][a] = im[i][a] = 0;
     for (uint32_t f = 0u; f < n_syms; f++) {
@@ -179,8 +199,13 @@ static S2_DEMOD_NOINLINE uint32_t s2_cp_follow_pilots(const uint8_t *gpre, uint3
             const uint32_t p = fo_q15(cs * sg, sn * sg);
             for (int a = 0; a < 4; a++) {
                 const uint32_t y = s[(uint32_t)a * (S2_DEM_GPRE_ANT_OFF / 4u) + (uint32_t)i];
-                re[i][a] += fo_smusd(y, p) >> 2;
-                im[i][a] += fo_smuadx(y, p) >> 2;
+                const int32_t pr = fo_smusd(y, p), pi = fo_smuadx(y, p);
+                re[i][a] += pr >> 2;
+                im[i][a] += pi >> 2;
+                if (irc && f < 4u) {
+                    zr[f][i][a] = (float)pr * k_inv;
+                    zi[f][i][a] = (float)pi * k_inv;
+                }
             }
             if (i < 23) {
                 const int m = k_step[i];
@@ -191,6 +216,7 @@ static S2_DEMOD_NOINLINE uint32_t s2_cp_follow_pilots(const uint8_t *gpre, uint3
         }
     }
     if (cnt == 0u) return 0u;
+    if (irc) s2_cp_irc_ingest_pilots(irc, n_syms, good, zr, zi);
     if (cnt == 4u) {
         for (int i = 0; i < 24; i++) for (int a = 0; a < 4; a++) {
             q[i][a] = fo_top((int32_t)((uint32_t)re[i][a] << 1), (int32_t)((uint32_t)im[i][a] << 1));
@@ -222,7 +248,7 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
 
     if (!t->tbl) s2_cp_follow_tables(t);
     if (!t->on) t->turn = 0.0f;
-    if (s2_cp_follow_pilots(gpre, n_syms, good, c, g, t->turn, q, poll_cb, poll_ctx) == 0u) return;
+    if (s2_cp_follow_pilots(gpre, n_syms, good, c, g, t->turn, q, &t->irc, poll_cb, poll_ctx) == 0u) return;
     if (poll_cb) poll_cb(poll_ctx);
 
     /* 1. Does the kept channel still fit the continual pilots, and is the delay still right? */
@@ -249,10 +275,35 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
         t->off_i += 0.1f * (j - t->off_i);
         const float lim = 1.2601582f * t->off_r;                       /* tan(S2_FOLLOW_TURN_MAX) */
         if (t->coh < S2_FOLLOW_COH_MIN || t->off_r <= 0.0f || t->off_i > lim || t->off_i < -lim) {
-            /* The search covers +-24 samples from no delay at all, or noise would walk away with it bank by bank */
-            t->on = 0u;
-            t->turn = 0.0f;
-            (void)s2_cp_follow_pilots(gpre, n_syms, good, c, g, 0.0f, q, poll_cb, poll_ctx);
+            int keep = 0;
+            if (t->irc.ready) {
+                uint32_t m_pil[24][4];
+                for (int i = 0; i < 24; i++) {
+                    const uint32_t *u = t->s1[t->near[i][0]], *v = t->s1[t->near[i][1]];
+                    for (int a = 0; a < 4; a++) m_pil[i][a] = fo_half(u[a], v[a]);
+                }
+                float wcoh = 0.0f, wr = 0.0f, wj = 0.0f;
+                if (s2_cp_irc_pilot_coh(&t->irc, m_pil, q, &wcoh, &wr, &wj)) {
+                    const float wlim = 1.2601582f * wr;
+                    if (wcoh >= S2_FOLLOW_COH_MIN && wr > 0.0f && wj <= wlim && wj >= -wlim) {
+                        t->coh = wcoh;
+                        t->off_r = 1.0f;
+                        t->off_i = 0.0f;
+                        keep = 1;
+                    }
+                }
+            }
+            if (!keep) {
+                /* The search covers +-24 samples from no delay at all, or noise would walk away with it bank by bank */
+                if (t->known_mode && ++t->known_bad >= 3u) {
+                    t->known_mode = 0u;
+                    t->known_hits = 0u;
+                    t->known_bad = 0u;
+                }
+                t->on = 0u;
+                t->turn = 0.0f;
+                (void)s2_cp_follow_pilots(gpre, n_syms, good, c, g, 0.0f, q, (struct s2_cp_irc *)0, poll_cb, poll_ctx);
+            }
         }
     }
     const uint32_t fresh = !t->on;
@@ -271,21 +322,26 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
         t->on = 1u;
     }
 
-    /* 2. Coarse channel at the comb places (a comb pilot is sent 4/3 as strong) */
-    for (int n = 0; n < S2_FOLLOW_N; n++) {
-        if (poll_cb && (n & 31) == 0) poll_cb(poll_ctx);
-        const uint32_t *u = q[t->seg[n]], *v = u + 4, mix = t->mix[n];
-        uint32_t *p = t->p[n];
-        for (int a = 0; a < 4; a++) {
-            const uint32_t rr = (u[a] & 0xffffu) | (v[a] << 16), ii = (u[a] >> 16) | (v[a] & 0xffff0000u);
-            p[a] = fo_top((int32_t)((uint32_t)fo_smuad(rr, mix) << 2), (int32_t)((uint32_t)fo_smuad(ii, mix) << 2));
+    /* 2. Coarse channel at the comb places (a comb pilot is sent 4/3 as strong).
+     *    Not needed when already initialized and exact 0x2b1u comb signs are locked. */
+    if (fresh || !t->known_mode) {
+        for (int n = 0; n < S2_FOLLOW_N; n++) {
+            if (poll_cb && (n & 31) == 0) poll_cb(poll_ctx);
+            const uint32_t *u = q[t->seg[n]], *v = u + 4, mix = t->mix[n];
+            uint32_t *p = t->p[n];
+            for (int a = 0; a < 4; a++) {
+                const uint32_t rr = (u[a] & 0xffffu) | (v[a] << 16), ii = (u[a] >> 16) | (v[a] & 0xffff0000u);
+                p[a] = fo_top((int32_t)((uint32_t)fo_smuad(rr, mix) << 2), (int32_t)((uint32_t)fo_smuad(ii, mix) << 2));
+            }
+        }
+        if (fresh) {
+            for (int n = 0; n < S2_FOLLOW_N; n++) for (int a = 0; a < 4; a++) t->s1[n][a] = t->s2[n][a] = t->p[n][a];
         }
     }
-    if (fresh) {
-        for (int n = 0; n < S2_FOLLOW_N; n++) for (int a = 0; a < 4; a++) t->s1[n][a] = t->s2[n][a] = t->p[n][a];
-    }
 
-    /* 3. Comb pilots: sign from all antennas together, then correct the kept channel */
+    /* 3. Comb pilots: exact 0x2b1u sign once confirmed, otherwise blind vote from all antennas together */
+    const uint32_t known = t->known_mode;
+    uint32_t k_match = 0u, k_total = 0u;
     for (uint32_t f = 0u; f < n_syms; f++) {
         if (!good[f] || (!use_full[f] && ph[f] != pred_ph[f])) continue;
         if (poll_cb) poll_cb(poll_ctx);
@@ -303,19 +359,67 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_bank(struct s2_cp_follow *t, const ui
             if (poll_cb && n - first == 56u) poll_cb(poll_ctx);
             if (n == 55u || n == 56u) continue;                        /* nothing is sent around the centre */
             uint32_t *s1 = t->s1[n], *s2 = t->s2[n], e[4];
-            const uint32_t *pc = t->p[n];
-            int64_t d = 0;
-            for (uint32_t a = 0u; a < 4u; a++) {
-                e[a] = fo_turn(y[a * (S2_DEM_GPRE_ANT_OFF / 4u)], p);
-                d = fo_smlald(e[a], fo_half(pc[a], fo_half(pc[a], s1[a])), d);
+            uint32_t neg;
+            if (known) {
+                for (uint32_t a = 0u; a < 4u; a++) e[a] = fo_turn(y[a * (S2_DEM_GPRE_ANT_OFF / 4u)], p);
+                neg = fo_comb_neg(n);
+                if (((n >> 2) & 1u) == 0u) {
+                    const uint32_t *u = q[t->seg[n]];
+                    if (t->irc.active_irc) {
+                        uint32_t xs[4], rf[4];
+                        for (uint32_t a = 0u; a < 4u; a++) {
+                            xs[a] = fo_sub(e[a] ^ neg, neg);
+                            rf[a] = fo_half(u[a], u[4u + a]);
+                        }
+                        k_total++;
+                        if (s2_cp_irc_dot_q15(&t->irc.p[s2_irc_comb_band((int)n)], xs, rf) >= 0.0f) k_match++;
+                    } else {
+                        int32_t v = 0;
+                        for (uint32_t a = 0u; a < 4u; a++) v += fo_smuad(fo_sub(e[a] ^ neg, neg), fo_half(u[a], u[4u + a])) >> 2;
+                        k_total++;
+                        if (v >= 0) k_match++;
+                    }
+                }
+            } else {
+                const uint32_t *pc = t->p[n];
+                int64_t d = 0;
+                for (uint32_t a = 0u; a < 4u; a++) {
+                    e[a] = fo_turn(y[a * (S2_DEM_GPRE_ANT_OFF / 4u)], p);
+                    d = fo_smlald(e[a], fo_half(pc[a], fo_half(pc[a], s1[a])), d);
+                }
+                neg = (uint32_t)((int32_t)(d >> 32) >> 31);
+                k_total++;
+                if (neg == fo_comb_neg(n)) k_match++;
             }
             /* the continual pilots at 0, 101, 106 and 111 are as strong as the comb pilots (measured in real.bin) */
             for (uint32_t a = 0u; a < 4u; a++) {
-                const uint32_t x = (d < 0) ? fo_sub(0u, e[a]) : e[a];
+                const uint32_t x = fo_sub(e[a] ^ neg, neg);
                 const uint32_t u = fo_half(s1[a], fo_half(s1[a], x));
                 s1[a] = u;
                 s2[a] = fo_half(s2[a], fo_half(s2[a], u));
             }
+        }
+    }
+    if (known) {
+        if (k_total >= 32u && t->coh >= 0.5f) {
+            if (k_match * 20u < k_total * 13u) {
+                if (++t->known_bad >= 4u) {
+                    t->known_mode = 0u;
+                    t->known_hits = 0u;
+                    t->known_bad = 0u;
+                }
+            } else if (t->known_bad > 0u) {
+                t->known_bad--;
+            }
+        }
+    } else if (k_total >= 80u && t->coh >= 0.7f) {
+        if (k_match * 10u >= k_total * 8u) {
+            if (++t->known_hits >= 3u) {
+                t->known_mode = 1u;
+                t->known_bad = 0u;
+            }
+        } else {
+            t->known_hits = 0u;
         }
     }
 }
@@ -348,11 +452,10 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_weights(struct s2_cp_follow *t, struc
     if (active == 0u) active = 0xfu;
     e->used_mask = active;
 
-    float nmax = 1e-12f, pw[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, wn[4];
-    for (int a = 0; a < 4; a++) if ((active & (1u << a)) && noise_in[a] > nmax) nmax = noise_in[a];
+    float pw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    s2_cp_irc_prepare(&t->irc, active, noise_in);
     for (int a = 0; a < 4; a++) {
-        wn[a] = (active & (1u << a)) ? s2_fminf(nmax / s2_fmaxf(noise_in[a], 1e-12f), 1e4f) : 0.0f;
-        e->wn[a] = wn[a];
+        e->wn[a] = 0.25f * (t->irc.p[0].d[a] + t->irc.p[1].d[a] + t->irc.p[2].d[a] + t->irc.p[3].d[a]);
     }
 
     /* 1. Three banks on: level 2*s1 - s2 and three times the trend (s1 - s2) / 3. All of t is read here, before
@@ -369,29 +472,29 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_weights(struct s2_cp_follow *t, struc
     }
     if (poll_cb) poll_cb(poll_ctx);
 
-    /* 2. Half of each place and a quarter of each neighbour against noise; maximum ratio; delay and slope back in */
+    /* 2. Half of each place and a quarter of each neighbour; sub-band MMSE-IRC (shrinks to MRC); delay & slope back in */
     float cs, sn, dc, ds, mx = 1e-30f, sum = 0.0f;
     s2_sincosf_fast(-444.0f * step - wph, &sn, &cs);
     s2_sincosf_fast(8.0f * step, &ds, &dc);
     for (int n = 0; n < S2_FOLLOW_N; n++) {
         const uint32_t *h0 = t->h[(n > 0) ? n - 1 : 0], *h1 = t->h[n], *h2 = t->h[(n < S2_FOLLOW_N - 1) ? n + 1 : n];
-        float hr[4], hi[4], q[4], den = 1e-9f, l1 = 0.0f;
+        const uint32_t b = s2_irc_comb_band(n);
+        float hr[4], hi[4], ur[4], ui[4], l1 = 0.0f;
         if (poll_cb && (n & 15) == 15) poll_cb(poll_ctx);
         for (int a = 0; a < 4; a++) {
             const uint32_t h = fo_half(h1[a], fo_half(h0[a], h2[a]));
             hr[a] = (float)(int16_t)h;
             hi[a] = (float)((int32_t)h >> 16);
-            q[a] = (hr[a] * hr[a] + hi[a] * hi[a]) * wn[a];
-            den += q[a];
         }
+        const float den = s2_fmaxf(s2_cp_irc_apply(&t->irc.p[b], hr, hi, ur, ui), 0.0f) + 1e-9f;
         const float inv = 1.0f / den;
+        const float ic = inv * cs, is = inv * sn;
         for (int a = 0; a < 4; a++) {
-            const float k = inv * wn[a], kc = k * cs, ks = k * sn;
-            const float x = hr[a] * kc - hi[a] * ks, y = hr[a] * ks + hi[a] * kc;
+            const float x = ur[a] * ic - ui[a] * is, y = ur[a] * is + ui[a] * ic;
             const float ax = s2_fabsf(x), ay = s2_fabsf(y), l = ax + ay;
             t->w[n][2 * a] = x;
             t->w[n][2 * a + 1] = y;
-            pw[a] += q[a] * inv;
+            pw[a] += s2_fmaxf(hr[a] * ur[a] + hi[a] * ui[a], 0.0f) * inv;
             if (ax > mx) mx = ax;
             if (ay > mx) mx = ay;
             if (l > l1) l1 = l;
@@ -401,7 +504,14 @@ static S2_DEMOD_NOINLINE void s2_cp_follow_weights(struct s2_cp_follow *t, struc
         sn = cs * ds + sn * dc;
         cs = nc;
     }
-    for (int a = 0; a < 4; a++) e->share[a] = pw[a] * (1.0f / (float)S2_FOLLOW_N);
+    {
+        float psum = pw[0] + pw[1] + pw[2] + pw[3];
+        if (psum > 1e-30f) {
+            for (int a = 0; a < 4; a++) e->share[a] = pw[a] / psum;
+        } else {
+            for (int a = 0; a < 4; a++) e->share[a] = 0.0f;
+        }
+    }
 
     /* 3. One scale for all, to 16 bits */
     const float mean = sum * (1.0f / (float)S2_FOLLOW_N);
